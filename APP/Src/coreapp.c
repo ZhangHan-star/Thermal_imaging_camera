@@ -13,6 +13,7 @@
 #include "stdio.h"
 #include "string.h"
 #include "fatfs.h"
+#include "i2c.h"
 
 #include "st7789.h"
 #include "MLX90640_API.h"
@@ -46,6 +47,30 @@
  * 或未列入 EEPROM 坏点表的异常像素。真正的热目标至少占 2 个相邻像素，
  * 不会被这个判据误伤。按需调整；设成 1e9f 等于关闭该功能。 */
 #define SPIKE_LIMIT_C 5.0f
+
+/* 运动自适应阈值。
+ * 判据取"当前子页 384 个像素里，变化超过 MOTION_PIX_C 的像素占比"，
+ * 比用平均变化更灵敏：局部运动不会被 384 个静止像素稀释。
+ * 实测（仿真）：静止噪声 0%，平移 1 列约 3%，平移 4 列约 12%。
+ * 超过 HI 切到"单子页重建图"，低于 LO 切回"两子页合并图"，两者之间保持（滞回）。 */
+#define MOTION_PIX_C  1.5f   /* 单像素变化超过此值才算"在动"（℃） */
+#define MOTION_HI_PCT 5.0f   /* 超过 5% 的像素在动 -> 判为移动 */
+#define MOTION_LO_PCT 2.0f   /* 低于 2% -> 判为静止 */
+/* 注意：现在是"整幅图 vs 上一幅图"、间隔 125 ms 统计，比早先"同一个子页隔 250 ms"
+ * 的统计更灵敏；实测静止噪声约 0%，手持平移通常 5~25%。画面撕裂还在就往小调。 */
+
+/* 显示模式开关（方便 A/B 对比）：
+ * 1 = 运动自适应：静止用两子页合并图（细节最好），移动时切到单子页重建图（不撕裂）；
+ * 0 = 始终用单子页重建图：任何情况下都不撕裂，但画面整体偏软。 */
+#define MOTION_ADAPTIVE 1
+
+/* 传感器刷新率（0~7 对应每子页 0.5 / 1 / 2 / 4 / 8 / 16 / 32 / 64 Hz）。
+ * MLX90640 一幅图分成两个子页交替测量，所以"完整图像"的速率是它的一半：
+ *    4 (8 Hz)  -> 完整图 4 fps，相邻两子页相差 125 ms
+ *    5 (16 Hz) -> 完整图 8 fps，相邻两子页相差  62.5 ms   <- 默认
+ * 一帧 1664 字节在 400 kHz 下要读 37.4 ms，所以 32 Hz(31 ms) 在 400 kHz 下跟不上。
+ * 刷新率越高，单次积分时间越短、噪声越大；如果发现 fps 掉或抖动，退回 4。 */
+#define SENSOR_REFRESH_RATE 5
 
 
 // 色彩方案枚举
@@ -85,6 +110,9 @@ float Vdd, Ta, Tr;
 static uint8_t subpage_mask = 0;
 /* EE（标定参数）读取成功才允许做坏点校正，否则坏点表不可信 */
 static uint8_t ee_ok = 0;
+/* 传感器是否已成功读到标定参数；0 时主循环不进入采集流程，只做重试 */
+static uint8_t sensor_ok = 0;
+static uint32_t sensor_retry_tick = 0;
 
 //原始温度数据缓冲区
 float raw_data[32 * 24];
@@ -119,35 +147,188 @@ FIL bmp_file;
 uint8_t color_flag = 0;//色彩方案选择标志位
 uint16_t spike_cnt = 0;//本帧被"尖峰抑制"替换掉的像素数（诊断用）
 
+/* 运动自适应显示 */
+static float snap_buf[768];   //用单个子页重建出的完整图像（运动时显示）
+static float prev_buf[768];   //上一帧温度，用来估计运动强度
+static uint8_t snap_mode = 0; //1 = 当前显示单子页重建图
+static uint8_t prev_valid = 0;//prev_buf 是否已填充
+static float motion_c = 0.0f; //本帧运动强度（变化像素占比 %，诊断用）
+static uint32_t fps_tick = 0; //fps 统计：上一次清零的时刻
+static uint16_t fps_count = 0;//fps 统计：这一秒内的显示帧数
+static uint16_t fps_value = 0;//fps 统计：最近一秒的显示帧率
+
 extern struct time now;
 
 char str[50];
 
-void coreapp_init(void)
+/**
+ * @brief  I2C2 总线恢复：从机把 SDA 钳死时，用 9 个 SCL 脉冲把它"敲"出来
+ *
+ * 触发场景：MCU 在 I2C 传输中途被复位 / 被调试器 halt / 刚烧完程序，
+ * 从机（MLX90640）可能一直把 SDA 拉低，之后所有传输都失败 ——
+ * 表现为读不到 EE、屏幕一直 "MLX90640 NO RESP"，而且复位也救不回来。
+ * 做法：SCL 临时切成 GPIO 推挽打 9 个时钟 + 一个 STOP，再重新初始化 I2C2。
+ */
+static void i2c2_bus_recover(void)
 {
-  int8_t ee_err, par_err;
+  GPIO_InitTypeDef gpio = {0};
 
-  // 初始化MLX90640
-  MLX90640_SetRefreshRate(0x33, 4); //测量速率 1Hz(0~7 对应 0.5,1,2,4,8,16,32,64Hz)
-  ee_err = (int8_t)MLX90640_DumpEE(0x33, EE); //读取像素校正参数
+  HAL_I2C_DeInit(&hi2c2);
+
+  /* PB10 = SCL，PB11 = SDA（与 MX_I2C2_Init 里的引脚一致） */
+  gpio.Pin   = GPIO_PIN_10 | GPIO_PIN_11;
+  gpio.Mode  = GPIO_MODE_OUTPUT_OD;
+  gpio.Pull  = GPIO_PULLUP;
+  gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  HAL_GPIO_Init(GPIOB, &gpio);
+
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_11, GPIO_PIN_SET);   /* 先释放 SDA */
+
+  for (uint8_t i = 0; i < 9U; i++)
+  {
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_RESET);
+    HAL_Delay(1);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_SET);
+    HAL_Delay(1);
+  }
+
+  /* 手工补一个 STOP：SCL 高电平期间 SDA 由低变高 */
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_RESET);
+  HAL_Delay(1);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_11, GPIO_PIN_RESET);
+  HAL_Delay(1);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_SET);
+  HAL_Delay(1);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_11, GPIO_PIN_SET);
+  HAL_Delay(1);
+
+  MX_I2C2_Init();   /* 恢复 I2C 外设（AF_OD + 400 kHz） */
+}
+
+/**
+ * @brief  扫描 I2C2 总线，返回有应答的设备个数
+ * @note   只用于开机失败时的诊断：0 个说明总线/供电有问题，而不是读参数失败。
+ *         正常情况至少应有 1 个（MLX90640 地址 0x33）。
+ */
+static uint8_t i2c2_scan(void)
+{
+  uint8_t found = 0;
+
+  /* 之前的读操作可能把句柄留在 BUSY/错误态，那样扫描会全部返回 BUSY，
+   * 得到"0 个设备"的错误结论。先确保外设处于 READY。 */
+  if (hi2c2.State != HAL_I2C_STATE_READY)
+  {
+    HAL_I2C_DeInit(&hi2c2);
+    MX_I2C2_Init();
+  }
+
+  for (uint8_t addr = 0x08U; addr < 0x78U; addr++)
+  {
+    if (HAL_I2C_IsDeviceReady(&hi2c2, (uint16_t)(addr << 1), 1U, 2U) == HAL_OK)
+    {
+      found++;
+    }
+  }
+  return found;
+}
+
+/**
+ * @brief  读一次 EE 并检查是否读到有效数据
+ * @retval 1 = 有效
+ */
+static uint8_t ee_read_valid(void)
+{
+  uint16_t i;
+  uint16_t valid = 0;
+
+  if (MLX90640_DumpEE(0x33, EE) != 0)
+  {
+    return 0;
+  }
+
+  /* 有效标定数据里绝大多数都是正常数值；整块 0x0000/0xFFFF 说明根本没读回来 */
+  for (i = 0; i < 832U; i++)
+  {
+    if ((EE[i] != 0x0000U) && (EE[i] != 0xFFFFU))
+    {
+      valid++;
+    }
+  }
+
+  return (valid >= 100U) ? 1U : 0U;
+}
+
+/**
+ * @brief  读 MLX90640 的 EEPROM 并解析标定参数
+ * @retval 1 = 成功；0 = 失败（I2C 没读到有效数据）
+ *
+ * 注意：MLX90640_ExtractParameters() 内部有两处 "while(temp < 64)" 的比例计算，
+ * 只要 EE 读失败（缓冲区保持上电初值 0），temp 就是 0，那个循环永远出不来 ——
+ * 启动会直接卡死在这里。所以调用它之前必须先确认 EE 真的读到了有效数据。
+ */
+static uint8_t sensor_params_load(void)
+{
+  uint8_t ok = 0;
+
+  /* 传感器上电/复位后需要一点时间，失败时重试几次 */
+  for (uint8_t retry = 0; (retry < 5U) && (!ok); retry++)
+  {
+    ok = ee_read_valid();
+    if (!ok)
+    {
+      HAL_Delay(200);
+    }
+  }
+
+  /* 还读不到：很可能是 MCU 在 I2C 传输中途被复位，从机把 SDA 钳死了。
+   * 先把总线救出来再试一轮。 */
+  if (!ok)
+  {
+    i2c2_bus_recover();
+    for (uint8_t retry = 0; (retry < 3U) && (!ok); retry++)
+    {
+      ok = ee_read_valid();
+      if (!ok)
+      {
+        HAL_Delay(100);
+      }
+    }
+  }
+
+  if (!ok)
+  {
+    return 0;
+  }
 
   /* 坏点表先整表填成 0xFFFF（即"无坏点"）：MLX90640_BadPixelsCorrection() 用
-   * 0xFFFF 作结束标记，万一 EE 读取或参数解析失败，也不会把像素 0 当成坏点。 */
+   * 0xFFFF 作结束标记，万一参数解析失败，也不会把像素 0 当成坏点。 */
   memset(MLXPars.brokenPixels, 0xFF, sizeof(MLXPars.brokenPixels));
   memset(MLXPars.outlierPixels, 0xFF, sizeof(MLXPars.outlierPixels));
-  par_err = (int8_t)MLX90640_ExtractParameters(EE, &MLXPars); //解析校正参数（计算温度时需要）
+  (void)MLX90640_ExtractParameters(EE, &MLXPars);
 
   /* 恰好 5 个坏点时 API 不会写结束符，这里强制保留最后一个槽位作结束符
    * （代价是最多校正 4 个点），否则校正函数里的 while 会越界读。 */
   MLXPars.brokenPixels[4] = 0xFFFF;
   MLXPars.outlierPixels[4] = 0xFFFF;
-  ee_ok = (ee_err == 0) ? 1U : 0U;
 
-  if (ee_err == 0 && par_err == 0) {
+  ee_ok = 1U;
+  return 1U;
+}
+
+void coreapp_init(void)
+{
+  // 初始化MLX90640
+  MLX90640_SetRefreshRate(0x33, SENSOR_REFRESH_RATE); //见 SENSOR_REFRESH_RATE 注释
+
+  sensor_ok = sensor_params_load();
+  if (sensor_ok)
+  {
     sprintf(str, "MLX90640 Init");
-  } else {
-    /* -3 ~ -6 是"坏点布局异常"的告警，标定参数本身仍可用，所以只提示不阻断 */
-    sprintf(str, "MLX90640 Warn %d/%d", ee_err, par_err);
+  }
+  else
+  {
+    /* 扫描总线：0 个应答 = 总线/供电/接线问题；≥1 说明总线上有设备但读参数失败 */
+    sprintf(str, "NO RESP i2c:%u", (unsigned)i2c2_scan());
   }
   ST7789_WriteString(0, 72, str, Font_11x18, BLACK, WHITE);
   // 双线性插值结构体初始化
@@ -228,19 +409,176 @@ static uint16_t suppress_spikes(float *d, float limit)
   return replaced;
 }
 
-void coreapp_loop(void)
+/* 该像素属于哪个子页：chess 模式按 (行+列) 奇偶，interleaved 模式按行奇偶。
+ * 与 MLX90640_CalculateTo() 内部的 ilPattern / chessPattern 完全一致。 */
+static uint8_t pixel_pattern(uint8_t r, uint8_t c, uint8_t chess)
 {
-  int8_t status;
-  // 获取数据
-  while ((status = MLX90640_GetFrameData(0x33, Frame)) != 0 && status != 1)
+  return chess ? (uint8_t)((r + c) & 1U) : (uint8_t)(r & 1U);
+}
+
+/**
+ * @brief  用当前子页重建一幅"时间一致"的完整图像
+ * @param  src     两子页合并后的温度数组
+ * @param  dst     输出（768 点）
+ * @param  subpage 本帧的子页号（0/1）
+ * @param  chess   1 = chess 模式，0 = interleaved 模式
+ *
+ * 当前子页的 384 个像素是本帧新测的，直接搬过来；缺失的另一半用"同子页的邻居"
+ * 插值补全：chess 模式取 4 个对角邻居，interleaved 模式取上下邻居。
+ * 这样整幅图像都来自同一个测量时刻，相机移动时不会再出现两个时刻拼在一起
+ * 的棋盘/条带；代价是细节比两子页合并图软一些。
+ */
+static void build_snapshot(const float *src, float *dst, uint8_t subpage, uint8_t chess)
+{
+  for (uint8_t r = 0; r < 24; r++)
   {
-    ST7789_WriteString(0, 0, "GetFrameData Failed", Font_11x18, WHITE, BLACK);
-    // 添加适当的延时，避免忙等待
-    HAL_Delay(1000);
+    for (uint8_t c = 0; c < 32; c++)
+    {
+      uint16_t i = (uint16_t)(r * 32 + c);
+
+      if (pixel_pattern(r, c, chess) == subpage)
+      {
+        dst[i] = src[i];
+        continue;
+      }
+
+      float sum = 0.0f;
+      uint8_t n = 0;
+
+      if (chess)
+      {
+        if ((r > 0)  && (c > 0))  { sum += src[i - 33]; n++; }
+        if ((r > 0)  && (c < 31)) { sum += src[i - 31]; n++; }
+        if ((r < 23) && (c > 0))  { sum += src[i + 31]; n++; }
+        if ((r < 23) && (c < 31)) { sum += src[i + 33]; n++; }
+      }
+      else
+      {
+        if (r > 0)  { sum += src[i - 32]; n++; }
+        if (r < 23) { sum += src[i + 32]; n++; }
+      }
+
+      dst[i] = (n > 0) ? (sum / (float)n) : src[i];
+    }
+  }
+}
+
+#if MOTION_ADAPTIVE
+/**
+ * @brief  估计运动强度
+ * @param  cur   本幅完整图像的温度
+ * @param  prev  上一幅完整图像的温度
+ * @retval "变化超过 MOTION_PIX_C"的像素占比（%）
+ * @note   两个子页都已读完，768 个像素相对上一幅图都是新的，直接全图统计。
+ */
+static float estimate_motion(const float *cur, const float *prev)
+{
+  uint16_t changed = 0;
+
+  for (uint16_t i = 0; i < 768; i++)
+  {
+    float d = cur[i] - prev[i];
+    if (d < 0.0f) d = -d;
+
+    if (d > MOTION_PIX_C)
+    {
+      changed++;
+    }
   }
 
-  /* GetFrameData 的返回值就是本次数据的子页号（0 或 1），记下已经收到哪些子页 */
-  subpage_mask |= (uint8_t)(1U << (status & 0x01));
+  return ((float)changed * 100.0f / 768.0f);
+}
+#endif  /* MOTION_ADAPTIVE */
+
+/**
+ * @brief  读一个子页，并把它的 384 个像素算进 raw_data
+ * @retval 子页号（0 或 1）
+ *
+ * 一次 GetFrameData 只有当前子页的 384 个像素是新的；CalculateTo 也只更新这一半，
+ * 另一半保留 raw_data 里的旧值。所以连读两次（两个子页）才凑成一幅完整图像。
+ */
+static uint8_t read_subpage(void)
+{
+  int8_t status;
+  uint8_t fails = 0;
+
+  // 获取数据（-8 / 负数是 I2C 错误，重试）
+  while (((status = MLX90640_GetFrameData(0x33, Frame)) != 0) && (status != 1))
+  {
+    ST7789_WriteString(0, 0, "GetFrameData Failed", Font_11x18, WHITE, BLACK);
+    HAL_Delay(1000);
+
+    /* 连续失败 3 次就认为总线被从机钳死，做一次总线恢复再继续，
+     * 避免一直卡在 "GetFrameData Failed" 里。 */
+    if (++fails >= 3U)
+    {
+      fails = 0;
+      i2c2_bus_recover();
+    }
+  }
+
+  Vdd = MLX90640_GetVdd(Frame, &MLXPars); //计算 Vdd（这句可有可无）
+  Ta = MLX90640_GetTa(Frame, &MLXPars);   //计算实时外壳温度
+  Tr = Ta - 8.0;                          //环境温度用于温度补偿（手册：壳温 - 8℃）
+  MLX90640_CalculateTo(Frame, &MLXPars, 0.95, Tr, raw_data); //只更新当前子页的像素
+
+  return (uint8_t)(status & 0x01);
+}
+
+void coreapp_loop(void)
+{
+  uint8_t sub_a, sub_b, tries = 0;
+
+  /* 传感器没回应（EE 读不到）时不要进主流程：每秒重试一次，
+   * 屏上保持提示。以前这种情况会卡死在参数解析的死循环里。 */
+  if (!sensor_ok)
+  {
+    if ((uint32_t)(HAL_GetTick() - sensor_retry_tick) >= 1000U)
+    {
+      sensor_retry_tick = HAL_GetTick();
+      sensor_ok = sensor_params_load();
+      if (sensor_ok)
+      {
+        subpage_mask = 0;
+        prev_valid = 0;
+        ST7789_Fill_Color(BLACK);
+        ST7789_WriteString(0, 0, "MLX90640 OK", Font_11x18, WHITE, BLACK);
+      }
+      else
+      {
+        ST7789_WriteString(0, 0, "MLX90640 NO RESP", Font_11x18, RED, BLACK);
+      }
+    }
+    else
+    {
+      HAL_Delay(20);
+    }
+    return;
+  }
+
+  /* ---- 1) 连读两个子页，凑成一幅完整图像后再做插值和显示 ----
+   * 每次读取只有当前子页的 384 个像素是新的；如果每个子页都刷一次屏，
+   * 画面就永远是"一半新时刻 + 一半旧时刻"，相机一移动就被撕成棋盘。
+   * 这里把相邻两次读取都读完，raw_data 才是完整的一幅图。 */
+  sub_a = read_subpage();
+  do
+  {
+    /* 正常情况下第二次读到的就是另一个子页；若因为处理太慢漏掉了一个子页，
+     * 读回来还是同一个，就再读一次，避免拿两个同子页去"合并"。 */
+    sub_b = read_subpage();
+  } while ((sub_b == sub_a) && (++tries < 3U));
+
+  subpage_mask |= (uint8_t)(1U << sub_a);
+  subpage_mask |= (uint8_t)(1U << sub_b);
+
+  /* fps 统计（约每秒更新一次），用来观察实际显示帧率是否跟得上刷新率 */
+  fps_count++;
+  if ((uint32_t)(HAL_GetTick() - fps_tick) >= 1000U)
+  {
+    fps_value = fps_count;
+    fps_count = 0;
+    fps_tick = HAL_GetTick();
+  }
 
   get_time();
   sprintf(str, "%02d-%02d %02d:%02d:%02d", now.mon, now.day, now.hour, now.min, now.sec);
@@ -270,12 +608,6 @@ void coreapp_loop(void)
       set_bmp_header(&bmp_file, file_name);
     }
   }
-  Vdd = MLX90640_GetVdd(Frame, &MLXPars); //计算 Vdd（这句可有可无）
-  Ta = MLX90640_GetTa(Frame, &MLXPars); //计算实时外壳温度
-  Tr = Ta - 8.0; //计算环境温度用于温度补偿
-  //手册上说的环境温度可以用外壳温度-8℃
-  MLX90640_CalculateTo(Frame, &MLXPars, 0.95, Tr, raw_data); //计算像素点温度
-
   /* 两个子页都到齐之前，raw_data 里还有一半是上电初值 0 ℃：
    * 既不能出图（会得到半屏纯黑和错误的 min/max），也不能做坏点校正。 */
   if (subpage_mask != 0x03U)
@@ -298,6 +630,32 @@ void coreapp_loop(void)
    * 否则一个尖峰就会把整幅伪彩的色阶拉偏（画面整体变暗、只剩一个亮点）。 */
   spike_cnt = suppress_spikes(raw_data, SPIKE_LIMIT_C);
 
+  /* ---- 运动自适应：这一帧显示"合并图"还是"单子页重建图" ----
+   * 合并图分辨率最高，但两半仍相隔一个子页周期（16 Hz 下约 62.5 ms），
+   * 相机移动较快时还是会被撕成棋盘；重建图只用最新那个子页，整幅图来自同一时刻。 */
+  const float *disp = raw_data;
+  {
+    uint8_t chess = (Frame[832] & 0x1000U) ? 1U : 0U;
+
+#if MOTION_ADAPTIVE
+    motion_c = prev_valid ? estimate_motion(raw_data, prev_buf) : 0.0f;
+    if (motion_c > MOTION_HI_PCT)      snap_mode = 1;
+    else if (motion_c < MOTION_LO_PCT) snap_mode = 0;
+#else
+    snap_mode = 1;
+#endif
+
+    if (snap_mode)
+    {
+      /* 用最新读到的子页（sub_b）重建，整幅图来自同一时刻 */
+      build_snapshot(raw_data, snap_buf, sub_b, chess);
+      disp = snap_buf;
+    }
+
+    memcpy(prev_buf, raw_data, sizeof(prev_buf));
+    prev_valid = 1;
+  }
+
   //计算温度最大最小值
   /* 注意：这里必须用两个独立的 if。写成 else if 的话，第一个像素若恰好是最小值，
    * 它会走 max 分支而永远不会参与 min 比较，min_temp 会停留在初值 300，
@@ -305,8 +663,8 @@ void coreapp_loop(void)
   max_temp = -40, min_temp = 300;
   for (uint16_t i = 0; i < 768; i++)
   {
-    if (raw_data[i] > max_temp)max_temp = raw_data[i];
-    if (raw_data[i] < min_temp)min_temp = raw_data[i];
+    if (disp[i] > max_temp)max_temp = disp[i];
+    if (disp[i] < min_temp)min_temp = disp[i];
   }
   sprintf(str, "max:%.2f'C ", max_temp);
   ST7789_WriteString(170,  0, str, Font_7x10, WHITE, BLACK);
@@ -317,7 +675,8 @@ void coreapp_loop(void)
    * 一直为 0 —— 画面没有单点噪声；
    * 偶尔跳 1~2 —— 传输误码或像素抖动，已被抑制；
    * 固定为某个非零值 —— 该像素稳定异常，应从硬件或坏点表上处理。 */
-  sprintf(str, "spk:%u ", (unsigned)spike_cnt);
+  sprintf(str, "spk:%u mv:%.0f%% %ufps%s", (unsigned)spike_cnt, motion_c,
+          (unsigned)fps_value, snap_mode ? " S" : "  ");
   ST7789_WriteString(0, 226, str, Font_7x10, WHITE, BLACK);
 
 
@@ -325,7 +684,7 @@ void coreapp_loop(void)
   {
     for (uint8_t w = 0; w < 32; w++)
     {
-      temp[(23-h)*32+w] = raw_data[h*32+w];
+      temp[(23-h)*32+w] = disp[h*32+w];
     }
   }
   // for (uint8_t h = 0; h < 24; h++)

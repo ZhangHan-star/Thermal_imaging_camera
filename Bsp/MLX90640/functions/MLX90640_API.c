@@ -1068,7 +1068,11 @@ void ExtractKtaPixelParameters(uint16_t *eeData, paramsMLX90640 *mlx90640)
     }
 
     ktaScale1 = 0;
-    while(temp < 64)
+    /* [!] 原版是 while(temp < 64)。temp 是 768 个系数的最大绝对值，
+     * 如果 EE 没读到（缓冲区全 0），temp 就是 0，0*2 永远小于 64 —— 死循环。
+     * 加 temp > 0 守卫：EE 无效时这里直接跳过，后续算出的系数为 0，
+     * 温度会不准但不会卡死，应用层会先检测并拒绝这种 EE。 */
+    while((temp > 0) && (temp < 64))
     {
         temp = temp*2;
         ktaScale1 = ktaScale1 + 1;
@@ -1160,7 +1164,8 @@ void ExtractKvPixelParameters(uint16_t *eeData, paramsMLX90640 *mlx90640)
     }
 
     kvScale = 0;
-    while(temp < 64)
+    /* [!] 同 kta：temp 为 0 时原版会死循环 */
+    while((temp > 0) && (temp < 64))
     {
         temp = temp*2;
         kvScale = kvScale + 1;
