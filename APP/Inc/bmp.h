@@ -56,7 +56,13 @@ typedef struct __attribute__((packed))
 {
   bmp_file_header_t file_header;
   bmp_info_header_t info_header;
-  rgb565_t RGB565_mask[4];
+  rgb565_t RGB565_mask[3];   // BI_BITFIELDS + 16bpp 只需要 R/G/B 三个掩码（12 字节）
 } bmp_all_header_t;
+
+/* 头部必须是 14(文件头) + 40(信息头) + 12(三个掩码) = 66 字节。
+ * 这里用编译期断言钉死：以后谁改了结构体却忘了改 bfOffBits，编译直接失败，
+ * 而不是生成一个"最左侧一列错位"的坏 BMP。 */
+_Static_assert(sizeof(bmp_all_header_t) == 66,
+               "BMP header must be 66 bytes (14 + 40 + 3 * 4)");
 
 #endif

@@ -925,10 +925,12 @@ void set_bmp_header(FIL *file, char *FILE_NAME)
   }
 
   bmp.file_header.bfType = 0x4D42;
-  bmp.file_header.bfSize = 54 + 272 * 204 * 2;
+  /* 偏移/大小一律用 sizeof(bmp) 计算：写死 54 而结构体是 70 字节时，
+   * 解码器会提前 16 字节（8 个像素）开始读，表现为每行最左侧一列数据错位。 */
+  bmp.file_header.bfSize = (uint32_t)sizeof(bmp) + 272U * 204U * 2U;
   bmp.file_header.bfReserved1 = 0;
   bmp.file_header.bfReserved2 = 0;
-  bmp.file_header.bfOffBits = 54;
+  bmp.file_header.bfOffBits = (uint32_t)sizeof(bmp);
 
   bmp.info_header.biSize = 40;
   bmp.info_header.biWidth = 272;
