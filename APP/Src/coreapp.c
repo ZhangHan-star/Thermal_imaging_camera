@@ -40,6 +40,13 @@
 #error "IMAGE_HEIGHT must be divisible by DEF_SEG"
 #endif
 
+/* 单像素尖峰抑制阈值（℃）。
+ * 传感器本身噪声只有 0.1 K 量级；如果出现"几度到几十度、且只占一个像素"的孤立点，
+ * 通常来自 I2C 传输误码（MLX90640 没有 CRC，1664 字节里翻一位就是垃圾数据）
+ * 或未列入 EEPROM 坏点表的异常像素。真正的热目标至少占 2 个相邻像素，
+ * 不会被这个判据误伤。按需调整；设成 1e9f 等于关闭该功能。 */
+#define SPIKE_LIMIT_C 5.0f
+
 
 // 色彩方案枚举
 typedef enum {
@@ -110,6 +117,7 @@ arm_bilinear_interp_instance_f32 bilinearInterp;
 uint8_t shutter_flag = 0;
 FIL bmp_file;
 uint8_t color_flag = 0;//色彩方案选择标志位
+uint16_t spike_cnt = 0;//本帧被"尖峰抑制"替换掉的像素数（诊断用）
 
 extern struct time now;
 
@@ -157,6 +165,68 @@ void coreapp_init(void)
   ST7789_Fill_Color(BLACK);
 }
 
+
+/**
+ * @brief  抑制孤立的单像素温度尖峰
+ * @param  d     温度数组（768 点，行优先，24 行 x 32 列）
+ * @param  limit 判定阈值（℃）
+ * @retval 本帧被替换掉的像素数
+ *
+ * 判据：某点比它"所有存在的四邻域"都高出（或都低于）limit 以上，才算孤立尖峰。
+ * 只要求比邻居众数突出、而不是比中值突出，目的是保住热目标的边缘——
+ * 热目标边缘上的点至少有一个同样热的邻居，不会被判定为孤立点。
+ * 替换值取四邻域的中值，避免把噪声平均进来。
+ */
+static uint16_t suppress_spikes(float *d, float limit)
+{
+  uint16_t replaced = 0;
+
+  for (uint8_t h = 0; h < 24; h++)
+  {
+    for (uint8_t w = 0; w < 32; w++)
+    {
+      uint16_t i = (uint16_t)(h * 32 + w);
+      float nb[4];
+      uint8_t k = 0;
+      float hi, lo, mid;
+
+      /* 收集存在的正交邻居：角落 2 个、边上 3 个、内部 4 个 */
+      if (w > 0)  nb[k++] = d[i - 1];
+      if (w < 31) nb[k++] = d[i + 1];
+      if (h > 0)  nb[k++] = d[i - 32];
+      if (h < 23) nb[k++] = d[i + 32];
+
+      hi = lo = nb[0];
+      for (uint8_t j = 1; j < k; j++)
+      {
+        if (nb[j] > hi) hi = nb[j];
+        if (nb[j] < lo) lo = nb[j];
+      }
+
+      if ((d[i] > hi + limit) || (d[i] < lo - limit))
+      {
+        /* 插入排序后取中值，k = 2 / 3 / 4 都适用 */
+        for (uint8_t a = 1; a < k; a++)
+        {
+          float v = nb[a];
+          uint8_t b = a;
+          while ((b > 0) && (nb[b - 1] > v))
+          {
+            nb[b] = nb[b - 1];
+            b--;
+          }
+          nb[b] = v;
+        }
+        mid = (k & 1U) ? nb[k >> 1] : ((nb[(k >> 1) - 1] + nb[k >> 1]) * 0.5f);
+
+        d[i] = mid;
+        replaced++;
+      }
+    }
+  }
+
+  return replaced;
+}
 
 void coreapp_loop(void)
 {
@@ -224,6 +294,10 @@ void coreapp_loop(void)
     MLX90640_BadPixelsCorrection(MLXPars.outlierPixels, raw_data, (int)badpix_mode, &MLXPars);
   }
 
+  /* 抑制孤立单像素尖峰：必须在算 max/min 之前做，
+   * 否则一个尖峰就会把整幅伪彩的色阶拉偏（画面整体变暗、只剩一个亮点）。 */
+  spike_cnt = suppress_spikes(raw_data, SPIKE_LIMIT_C);
+
   //计算温度最大最小值
   /* 注意：这里必须用两个独立的 if。写成 else if 的话，第一个像素若恰好是最小值，
    * 它会走 max 分支而永远不会参与 min 比较，min_temp 会停留在初值 300，
@@ -238,6 +312,13 @@ void coreapp_loop(void)
   ST7789_WriteString(170,  0, str, Font_7x10, WHITE, BLACK);
   sprintf(str, "min:%.2f'C ", min_temp);
   ST7789_WriteString(170, 10, str, Font_7x10, WHITE, BLACK);
+
+  /* 诊断：本帧被抑制掉的孤立尖峰数量。
+   * 一直为 0 —— 画面没有单点噪声；
+   * 偶尔跳 1~2 —— 传输误码或像素抖动，已被抑制；
+   * 固定为某个非零值 —— 该像素稳定异常，应从硬件或坏点表上处理。 */
+  sprintf(str, "spk:%u ", (unsigned)spike_cnt);
+  ST7789_WriteString(0, 226, str, Font_7x10, WHITE, BLACK);
 
 
   for (uint8_t h = 0; h < 24; h++)
