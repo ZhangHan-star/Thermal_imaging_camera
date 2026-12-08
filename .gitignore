@@ -1,6 +1,50 @@
-build/Debug/CMakeCache.txt
-build/Debug/.cmake/api/v1/query/client-vscode/query.json
-build/Debug/CMakeFiles/cmake.check_cache
+# ============================================================
+# 热成像相机 —— Git 忽略规则
+# 原则：源码与工程文件必须入库；可再生成的构建产物、个人 IDE 配置不入库。
+# ============================================================
+
+# ---------- 通用 ----------
+*.bak
+*.orig
+*.rej
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- 构建产物（各工具链通用）----------
+*.o
+*.d
+*.su
+*.cyclo
+*.map
+*.list
+*.elf
+*.axf
+*.hex
+*.bin
+*.s19
+
+# Keil：.uvprojx 里 OutputDirectory / ListingPath 指向的目录与输出镜像
+MDK-ARM/Objects/
+MDK-ARM/Listings/
 Thermal_imaging_camera
-image/
+
+# 旧的 CMake 实验残留（工程已不再使用 CMake）
+build/
+
+# ---------- STM32CubeIDE ----------
+# 构建产物与 Eclipse 个人工作区配置
+STM32CubeIDE/Debug/
+STM32CubeIDE/Release/
+STM32CubeIDE/.settings/
+# 各人不同的调试启动配置
+*.launch
+
+# ---------- MDK-ARM (Keil) ----------
+# 每人窗口布局不同，且文件里带用户名
+*.uvguix.*
+
+# ---------- 本地文件 ----------
 MDK-ARM.code-workspace
+image/
