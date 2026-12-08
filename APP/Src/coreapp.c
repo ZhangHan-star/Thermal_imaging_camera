@@ -621,7 +621,9 @@ void coreapp_loop(void)
     } else {
       shutter_flag = 1;
       char file_name[15];
-      sprintf(file_name, "%2d%2d%2d.bmp", now.hour, now.min, now.sec);
+      /* 用 %02d 补零：原来 %2d 会产生 " 9 5 3.bmp" 这种带空格的名字，
+       * 而 FatFs 此时是 8.3 短文件名模式，空格会被裁掉、结果长度不定。 */
+      sprintf(file_name, "%02d%02d%02d.bmp", now.hour, now.min, now.sec);
       set_bmp_header(&bmp_file, file_name);
     }
   }
