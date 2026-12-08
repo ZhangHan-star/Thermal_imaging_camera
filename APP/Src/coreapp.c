@@ -32,6 +32,13 @@
 #define IMAGE_HEIGHT 204 // 插值后图像高度
 #define INTERP_COEFF_W (IMAGE_WIDTH-1)/(RAW_WIDTH-1)
 #define INTERP_COEFF_H (IMAGE_HEIGHT-1)/(RAW_HEIGHT-1)
+/* 插值落点上限：留 0.01 的余量。
+ * arm_bilinear_interp_f32() 在落点正好等于最后一个采样点(31 / 23)时，仍会去读
+ * "下一个采样点"(yIndex+1 行)，越出 temp[768] 读到 image_data 的 RGB565 位模式，
+ * 被当成 float 解释后可达 1e34 量级 —— 即使权重只有 1e-6 也足以让画面炸掉。
+ * 表现为图像最底行出现黑白/洋红相间的碎线段。 */
+#define INTERP_XMAX ((float)(RAW_WIDTH  - 1) - 0.01f)
+#define INTERP_YMAX ((float)(RAW_HEIGHT - 1) - 0.01f)
 
 #if (IMAGE_WIDTH * 10 / RAW_WIDTH != DEF_MAG) || (IMAGE_HEIGHT * 10 / RAW_HEIGHT != DEF_MAG)
 #error "IMAGE_WIDTH/RAW_WIDTH or IMAGE_HEIGHT/RAW_HEIGHT does not match DEF_MAG"
@@ -71,6 +78,17 @@
  * 一帧 1664 字节在 400 kHz 下要读 37.4 ms，所以 32 Hz(31 ms) 在 400 kHz 下跟不上。
  * 刷新率越高，单次积分时间越短、噪声越大；如果发现 fps 掉或抖动，退回 4。 */
 #define SENSOR_REFRESH_RATE 5
+
+/* ---------------- 界面布局（像素） ----------------
+ * 320x240 屏：顶部状态栏 y=0..19，图像 y=20..223（272x204），底部状态栏 y=224..239，
+ * 右侧 x=272..319 空带放温度色标。注意任何画在 y>=20 的字都会被图像盖住。 */
+#define CSCALE_X   280   /* 色标左上角 X */
+#define CSCALE_Y   34    /* 色标左上角 Y */
+#define CSCALE_W   12    /* 色标宽度 */
+#define CSCALE_H   166   /* 色标高度 */
+
+/* 1 = 底部显示 spk/mv 调试信息（调参时用）；0 = 只显示 fps */
+#define UI_DEBUG   0
 
 
 // 色彩方案枚举
@@ -146,6 +164,7 @@ uint8_t shutter_flag = 0;
 FIL bmp_file;
 uint8_t color_flag = 0;//色彩方案选择标志位
 uint16_t spike_cnt = 0;//本帧被"尖峰抑制"替换掉的像素数（诊断用）
+static uint16_t cscale_buf[CSCALE_W * CSCALE_H]; //右侧温度色标缓冲（RGB565，已按大端存放）
 
 /* 运动自适应显示 */
 static float snap_buf[768];   //用单个子页重建出的完整图像（运动时显示）
@@ -581,8 +600,6 @@ void coreapp_loop(void)
   }
 
   get_time();
-  sprintf(str, "%02d-%02d %02d:%02d:%02d", now.mon, now.day, now.hour, now.min, now.sec);
-  ST7789_WriteString(0, 0, str, Font_11x18, WHITE, BLACK);
 
   //色彩映射选择
   if (HAL_GPIO_ReadPin(SW2_LF_GPIO_Port, SW2_LF_Pin) == GPIO_PIN_RESET){
@@ -666,18 +683,71 @@ void coreapp_loop(void)
     if (disp[i] > max_temp)max_temp = disp[i];
     if (disp[i] < min_temp)min_temp = disp[i];
   }
-  sprintf(str, "max:%.2f'C ", max_temp);
-  ST7789_WriteString(170,  0, str, Font_7x10, WHITE, BLACK);
-  sprintf(str, "min:%.2f'C ", min_temp);
-  ST7789_WriteString(170, 10, str, Font_7x10, WHITE, BLACK);
+  /* ---- 顶部状态栏：时间 / 中心点温度 / MAX / MIN ----
+   * MAX、MIN 两行必须完整落在 y=0..19：图像从 y=20 开始，超出 1 行就会被盖住。
+   * 7x10 字体放在 y=0 与 y=10 正好占 0..9 和 10..19。 */
+  sprintf(str, "%02d:%02d:%02d", now.hour, now.min, now.sec);
+  ST7789_WriteString(4, 1, str, Font_11x18, WHITE, BLACK);
 
-  /* 诊断：本帧被抑制掉的孤立尖峰数量。
-   * 一直为 0 —— 画面没有单点噪声；
-   * 偶尔跳 1~2 —— 传输误码或像素抖动，已被抑制；
-   * 固定为某个非零值 —— 该像素稳定异常，应从硬件或坏点表上处理。 */
-  sprintf(str, "spk:%u mv:%.0f%% %ufps%s", (unsigned)spike_cnt, motion_c,
-          (unsigned)fps_value, snap_mode ? " S" : "  ");
-  ST7789_WriteString(0, 226, str, Font_7x10, WHITE, BLACK);
+  /* 中心点温度：屏幕 (136,102) 对应温度阵列 (行11.5, 列15.5)，
+   * 翻转后温度行 11 来自 raw_data 行 23-11=12，列取 16。 */
+  sprintf(str, "C %4.1f", disp[12 * 32 + 16]);
+  ST7789_WriteString(104, 1, str, Font_11x18, YELLOW, BLACK);
+
+  sprintf(str, "MAX %4.1f", max_temp);
+  ST7789_WriteString((uint16_t)(316 - (int)strlen(str) * 7), 0,
+                     str, Font_7x10, BRRED, BLACK);
+  sprintf(str, "MIN %4.1f", min_temp);
+  ST7789_WriteString((uint16_t)(316 - (int)strlen(str) * 7), 10,
+                     str, Font_7x10, GBLUE, BLACK);
+
+  /* ---- 右侧竖向温度色标：跟随当前配色方案，上高下低 ---- */
+  for (uint16_t i = 0; i < CSCALE_H; i++)
+  {
+    uint16_t gray = (uint16_t)(65535U - (uint32_t)i * 65535U / (CSCALE_H - 1U));
+    uint16_t c = Gray16ToRGB565(gray, (ColorScheme)color_flag);
+
+    c = (uint16_t)((c << 8) | (c >> 8));           /* ST7789 按高字节在前接收 */
+    for (uint8_t k = 0; k < CSCALE_W; k++)
+    {
+      cscale_buf[i * CSCALE_W + k] = c;
+    }
+  }
+  ST7789_DrawImage(CSCALE_X, CSCALE_Y, CSCALE_W, CSCALE_H, cscale_buf);
+
+  sprintf(str, "%.0f", max_temp);
+  ST7789_WriteString((uint16_t)(316 - (int)strlen(str) * 7), 24,
+                     str, Font_7x10, BRRED, BLACK);
+  sprintf(str, "%.0f", min_temp);
+  ST7789_WriteString((uint16_t)(316 - (int)strlen(str) * 7), 202,
+                     str, Font_7x10, GBLUE, BLACK);
+  ST7789_WriteString(302, 214, "'C", Font_7x10, GRAY, BLACK);
+
+  /* ---- 底部状态栏：日期 / 当前配色 / fps ---- */
+  sprintf(str, "%02d-%02d", now.mon, now.day);
+  ST7789_WriteString(4, 228, str, Font_7x10, GRAY, BLACK);
+
+  switch (color_flag)
+  {
+    case COLOR_SCHEME_IRON:
+      ST7789_WriteString(64, 228, "IRON", Font_7x10, BRRED, BLACK);
+      break;
+    case COLOR_SCHEME_GRAYSCALE:
+      ST7789_WriteString(64, 228, "GRAY", Font_7x10, WHITE, BLACK);
+      break;
+    default:
+      ST7789_WriteString(64, 228, "COLD", Font_7x10, GBLUE, BLACK);
+      break;
+  }
+
+#if UI_DEBUG
+  sprintf(str, "spk:%u mv:%.0f%%", (unsigned)spike_cnt, motion_c);
+  ST7789_WriteString(120, 228, str, Font_7x10, GRAY, BLACK);
+#endif
+
+  sprintf(str, "%ufps", (unsigned)fps_value);
+  ST7789_WriteString((uint16_t)(316 - (int)strlen(str) * 7), 228,
+                     str, Font_7x10, GRAY, BLACK);
 
 
   for (uint8_t h = 0; h < 24; h++)
@@ -705,7 +775,16 @@ void coreapp_loop(void)
       for (uint16_t w = 0; w < 272; w++)
       {
         // temp_interp = arm_bilinear_interp_f32(&bilinearInterp, (float)(w / INTERP_COEFF_W), (float)((h + n * (IMAGE_HEIGHT / DEF_SEG)) / INTERP_COEFF_H));
-        temp_interp = arm_bilinear_interp_f32(&bilinearInterp, (float)(w / 8.741935f), (float)((h + n * 51) / 8.826086));
+        {
+          float fx = (float)(w / 8.741935f);
+          float fy = (float)((h + n * 51) / 8.826086);
+
+          /* 夹紧到最后一个采样点之前一点点，避免上面说的越界读 */
+          if (fx > INTERP_XMAX) fx = INTERP_XMAX;
+          if (fy > INTERP_YMAX) fy = INTERP_YMAX;
+
+          temp_interp = arm_bilinear_interp_f32(&bilinearInterp, fx, fy);
+        }
         temp_norma = (uint16_t)((temp_interp - min_temp) / (max_temp - min_temp) * 65535);
         // GrayToPseColor(temp_norma, 3, &R, &G, &B);
         // union_color_t.r = R;
@@ -724,6 +803,20 @@ void coreapp_loop(void)
 
     if(shutter_flag == 1)set_bmp_write_image(&bmp_file,image_data);
   }
+
+  /* ---- 中心十字准星：图像中心 (136,122)，画在图像之上 ----
+   * 1 px 线在 2 寸屏上太细，改成 3 px 粗 + 1 px 黑描边：
+   * 先画黑色外框（比白线四周各宽 1 px），再画白色准星，
+   * 这样在亮背景（热目标）和暗背景上都清晰。中心留 8x7 px 空腔不挡读数点。 */
+  ST7789_Fill(121, 120, 132, 124, BLACK);   /* 左臂黑边 */
+  ST7789_Fill(140, 120, 151, 124, BLACK);   /* 右臂黑边 */
+  ST7789_Fill(134, 107, 138, 118, BLACK);   /* 上臂黑边 */
+  ST7789_Fill(134, 126, 138, 137, BLACK);   /* 下臂黑边 */
+
+  ST7789_Fill(122, 121, 131, 123, WHITE);   /* 左臂 */
+  ST7789_Fill(141, 121, 150, 123, WHITE);   /* 右臂 */
+  ST7789_Fill(135, 108, 137, 117, WHITE);   /* 上臂 */
+  ST7789_Fill(135, 127, 137, 136, WHITE);   /* 下臂 */
   if(shutter_flag == 1){
     f_close(&bmp_file);
     sprintf(str,"Save Success!");
