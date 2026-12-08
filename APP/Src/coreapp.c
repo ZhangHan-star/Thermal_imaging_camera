@@ -11,6 +11,7 @@
 
 #include "coreapp.h"
 #include "stdio.h"
+#include "string.h"
 #include "fatfs.h"
 
 #include "st7789.h"
@@ -64,6 +65,20 @@ unsigned short Frame[834];
 paramsMLX90640 MLXPars;
 float Vdd, Ta, Tr;
 
+/* 子页合并状态：bit0 / bit1 分别表示子页 0 / 1 是否已经收到过。
+ *
+ * MLX90640 的 32x24 阵列被分成两个子页交替测量（chess 模式按 (行+列) 奇偶分，
+ * interleaved 模式按行奇偶分）。MLX90640_CalculateTo() 每次只计算"当前子页"的
+ * 384 个像素，其余像素保留 result 数组里的旧值 —— 所以只要把同一块 raw_data
+ * 跨帧复用，两帧就自动拼成一幅完整图像，这就是本工程的双子页合并方式。
+ *
+ * 注意：不要改成"先把两帧原始数据合并再算温度"，CalculateTo() 仍然只会更新
+ * 一半像素，另一半会变成上一帧的旧值。合并唯一的副作用是启动时另一半还是
+ * 上电初值 0 ℃，所以必须等两个子页都到齐再出图（见 coreapp_loop）。 */
+static uint8_t subpage_mask = 0;
+/* EE（标定参数）读取成功才允许做坏点校正，否则坏点表不可信 */
+static uint8_t ee_ok = 0;
+
 //原始温度数据缓冲区
 float raw_data[32 * 24];
 float temp[768];
@@ -102,11 +117,30 @@ char str[50];
 
 void coreapp_init(void)
 {
+  int8_t ee_err, par_err;
+
   // 初始化MLX90640
   MLX90640_SetRefreshRate(0x33, 4); //测量速率 1Hz(0~7 对应 0.5,1,2,4,8,16,32,64Hz)
-  MLX90640_DumpEE(0x33, EE); //读取像素校正参数
-  MLX90640_ExtractParameters(EE, &MLXPars); //解析校正参数（计算温度时需要）
-  sprintf(str, "MLX90640 Init");
+  ee_err = (int8_t)MLX90640_DumpEE(0x33, EE); //读取像素校正参数
+
+  /* 坏点表先整表填成 0xFFFF（即"无坏点"）：MLX90640_BadPixelsCorrection() 用
+   * 0xFFFF 作结束标记，万一 EE 读取或参数解析失败，也不会把像素 0 当成坏点。 */
+  memset(MLXPars.brokenPixels, 0xFF, sizeof(MLXPars.brokenPixels));
+  memset(MLXPars.outlierPixels, 0xFF, sizeof(MLXPars.outlierPixels));
+  par_err = (int8_t)MLX90640_ExtractParameters(EE, &MLXPars); //解析校正参数（计算温度时需要）
+
+  /* 恰好 5 个坏点时 API 不会写结束符，这里强制保留最后一个槽位作结束符
+   * （代价是最多校正 4 个点），否则校正函数里的 while 会越界读。 */
+  MLXPars.brokenPixels[4] = 0xFFFF;
+  MLXPars.outlierPixels[4] = 0xFFFF;
+  ee_ok = (ee_err == 0) ? 1U : 0U;
+
+  if (ee_err == 0 && par_err == 0) {
+    sprintf(str, "MLX90640 Init");
+  } else {
+    /* -3 ~ -6 是"坏点布局异常"的告警，标定参数本身仍可用，所以只提示不阻断 */
+    sprintf(str, "MLX90640 Warn %d/%d", ee_err, par_err);
+  }
   ST7789_WriteString(0, 72, str, Font_11x18, BLACK, WHITE);
   // 双线性插值结构体初始化
   bilinearInterp.numCols = 32;
@@ -134,6 +168,9 @@ void coreapp_loop(void)
     // 添加适当的延时，避免忙等待
     HAL_Delay(1000);
   }
+
+  /* GetFrameData 的返回值就是本次数据的子页号（0 或 1），记下已经收到哪些子页 */
+  subpage_mask |= (uint8_t)(1U << (status & 0x01));
 
   get_time();
   sprintf(str, "%02d-%02d %02d:%02d:%02d", now.mon, now.day, now.hour, now.min, now.sec);
@@ -169,12 +206,33 @@ void coreapp_loop(void)
   //手册上说的环境温度可以用外壳温度-8℃
   MLX90640_CalculateTo(Frame, &MLXPars, 0.95, Tr, raw_data); //计算像素点温度
 
+  /* 两个子页都到齐之前，raw_data 里还有一半是上电初值 0 ℃：
+   * 既不能出图（会得到半屏纯黑和错误的 min/max），也不能做坏点校正。 */
+  if (subpage_mask != 0x03U)
+  {
+    ST7789_WriteString(0, 100, "Merge subpages...", Font_11x18, WHITE, BLACK);
+    return;
+  }
+
+  /* 坏点 / 离群点校正：用相邻有效像素的插值替换坏点。
+   * 必须放在子页合并之后，否则会把上一子页的旧值当成邻居。
+   * mode：1 = chess（同一子页的邻居在对角线上），0 = interleaved（邻居在同一行）。 */
+  if (ee_ok)
+  {
+    uint8_t badpix_mode = (Frame[832] & 0x1000U) ? 1U : 0U;
+    MLX90640_BadPixelsCorrection(MLXPars.brokenPixels, raw_data, (int)badpix_mode, &MLXPars);
+    MLX90640_BadPixelsCorrection(MLXPars.outlierPixels, raw_data, (int)badpix_mode, &MLXPars);
+  }
+
   //计算温度最大最小值
+  /* 注意：这里必须用两个独立的 if。写成 else if 的话，第一个像素若恰好是最小值，
+   * 它会走 max 分支而永远不会参与 min 比较，min_temp 会停留在初值 300，
+   * 归一化分母变成负数，整幅图像的伪彩都会错乱。 */
   max_temp = -40, min_temp = 300;
   for (uint16_t i = 0; i < 768; i++)
   {
     if (raw_data[i] > max_temp)max_temp = raw_data[i];
-    else if (raw_data[i] < min_temp)min_temp = raw_data[i];
+    if (raw_data[i] < min_temp)min_temp = raw_data[i];
   }
   sprintf(str, "max:%.2f'C ", max_temp);
   ST7789_WriteString(170,  0, str, Font_7x10, WHITE, BLACK);
