@@ -101,7 +101,6 @@ int main(void)
   MX_I2C2_Init();
   MX_SPI1_Init();
   MX_FATFS_Init();
-  MX_USB_DEVICE_Init();
   MX_SPI2_Init();
   MX_TIM12_Init();
   MX_USART1_UART_Init();
@@ -144,6 +143,12 @@ int main(void)
     sprintf(buf,"Failed to mount.Error:%d  ", res);
   }
   ST7789_WriteString(0, 54, buf, Font_11x18, WHITE, BLACK);
+
+  /* USB 必须放在 W25Qxx 与 FatFs 就绪之后再启动：主机枚举完成后会立刻请求分区表，
+   * 此时介质若尚未初始化会返回 Not Ready，Windows 便缓存为“请插入磁盘”，
+   * 需要重新插拔才能恢复。原顺序里这个调用位于外设初始化块中，早于 MX_SPI2_Init()。
+   * 注意：用 CubeMX 重新生成代码时它会把这个调用加回上面的初始化块，需人工确认。 */
+  MX_USB_DEVICE_Init();
 
   coreapp_init();
 
@@ -225,8 +230,7 @@ void Error_Handler(void)
   }
   /* USER CODE END Error_Handler_Debug */
 }
-
-#ifdef  USE_FULL_ASSERT
+#ifdef USE_FULL_ASSERT
 /**
   * @brief  Reports the name of the source file and the source line number
   *         where the assert_param error has occurred.

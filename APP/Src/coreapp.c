@@ -18,6 +18,7 @@
 #include "DS3231.h"
 #include "bmp.h"
 #include "DS3231.h"
+#include "usbd_storage_if.h"
 
 #include "dsp/interpolation_functions.h"
 
@@ -149,10 +150,18 @@ void coreapp_loop(void)
   }
 
   if (HAL_GPIO_ReadPin(SW_OK_GPIO_Port, SW_OK_Pin) == GPIO_PIN_RESET){
-    shutter_flag = 1;
-    char file_name[15];
-    sprintf(file_name, "%2d%2d%2d.bmp", now.hour, now.min, now.sec);
-    set_bmp_header(&bmp_file, file_name);
+    /* PC 已枚举为 U 盘时不要写 Flash：主循环的写操作会被 USB 中断打断，
+     * 而 w25qxx_write() 内部的 4 KB 扇区缓冲区是静态的、不可重入，会造成数据错乱。
+     * 这也是原 Readme 里“连接PC时读写冲突”的根因。 */
+    if (STORAGE_IsUSBConfigured()) {
+      ST7789_WriteString(0, 100, "USB connected, skip save", Font_11x18, RED, BLACK);
+      HAL_Delay(800);
+    } else {
+      shutter_flag = 1;
+      char file_name[15];
+      sprintf(file_name, "%2d%2d%2d.bmp", now.hour, now.min, now.sec);
+      set_bmp_header(&bmp_file, file_name);
+    }
   }
   Vdd = MLX90640_GetVdd(Frame, &MLXPars); //计算 Vdd（这句可有可无）
   Ta = MLX90640_GetTa(Frame, &MLXPars); //计算实时外壳温度

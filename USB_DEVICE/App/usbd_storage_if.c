@@ -62,14 +62,24 @@ extern W25QXX_HandleTypeDef w25q64;
   * @{
   */
 
-// #define STORAGE_LUN_NBR                  1
-// #define STORAGE_BLK_NBR                  0x10000
-// #define STORAGE_BLK_SIZ                  0x200
+#define STORAGE_LUN_NBR                  1
+#define STORAGE_BLK_NBR                  0x10000
+#define STORAGE_BLK_SIZ                  0x200
 
 /* USER CODE BEGIN PRIVATE_DEFINES */
-#define STORAGE_LUN_NBR                  1
-#define STORAGE_BLK_NBR                  2048
-#define STORAGE_BLK_SIZ                  4096
+/* 本机介质是 W25Q64：8 MB，擦除扇区 4 KB。
+ * 上面的 CubeMX 默认值（0x10000 块 x 512 B = 32 MB）与硬件不符，这里用 #undef
+ * 覆盖而不是重复 define：既消除 "macro redefined" 告警，也让 CubeMX 重新生成
+ * 时不会再把错误默认值带进来。
+ * 这两个值必须与 FatFs 的 GET_SECTOR_COUNT / GET_SECTOR_SIZE（2048 / 4096）一致。 */
+#undef  STORAGE_BLK_NBR
+#undef  STORAGE_BLK_SIZ
+#define STORAGE_BLK_NBR                  2048U
+#define STORAGE_BLK_SIZ                  4096U
+
+/* 介质是否就绪：w25qxx_init() 只有识别到已知型号才会填好 block_count，
+ * 初始化失败时句柄会被 memset 清零，据此判断可避免访问未初始化的 SPI。 */
+#define STORAGE_MEDIUM_READY()           (w25q64.block_count != 0U)
 /* USER CODE END PRIVATE_DEFINES */
 
 /**
@@ -197,6 +207,11 @@ int8_t STORAGE_GetCapacity_FS(uint8_t lun, uint32_t *block_num, uint16_t *block_
   /* USER CODE BEGIN 3 */
   UNUSED(lun);
 
+  if (!STORAGE_MEDIUM_READY())
+  {
+    return (USBD_FAIL);
+  }
+
   *block_num  = STORAGE_BLK_NBR;
   *block_size = STORAGE_BLK_SIZ;
   return (USBD_OK);
@@ -212,8 +227,9 @@ int8_t STORAGE_IsReady_FS(uint8_t lun)
 {
   /* USER CODE BEGIN 4 */
   UNUSED(lun);
-  if(w25q64.device_id != 0x4017)return (USBD_FAIL);
-  return (USBD_OK);
+  /* 原实现写死 W25Q64(0x4017)：换 W25Q32/W25Q128 或 GD25Q64 就会永远 Not Ready。
+   * 改为判断驱动是否初始化成功，与具体型号无关。 */
+  return STORAGE_MEDIUM_READY() ? (USBD_OK) : (USBD_FAIL);
   /* USER CODE END 4 */
 }
 
@@ -246,8 +262,19 @@ int8_t STORAGE_Read_FS(uint8_t lun, uint8_t *buf, uint32_t blk_addr, uint16_t bl
   // UNUSED(buf);
   // UNUSED(blk_addr);
   // UNUSED(blk_len);
-  W25QXX_result_t res;
-  res = w25qxx_read(&w25q64, blk_addr * STORAGE_BLK_SIZ, buf, blk_len * STORAGE_BLK_SIZ);
+  /* 以前无论成败都返回 USBD_OK，主机只会拿到脏数据；这里做参数校验并传播错误，
+   * 失败时由 SCSI 层回 UNRECOVERED_READ_ERROR。 */
+  if ((buf == NULL) || (!STORAGE_MEDIUM_READY()) ||
+      (blk_addr >= STORAGE_BLK_NBR) || ((blk_addr + blk_len) > STORAGE_BLK_NBR))
+  {
+    return (USBD_FAIL);
+  }
+
+  if (w25qxx_read(&w25q64, blk_addr * STORAGE_BLK_SIZ,
+                  buf, blk_len * STORAGE_BLK_SIZ) != W25QXX_Ok)
+  {
+    return (USBD_FAIL);
+  }
   return (USBD_OK);
   /* USER CODE END 6 */
 }
@@ -267,8 +294,18 @@ int8_t STORAGE_Write_FS(uint8_t lun, uint8_t *buf, uint32_t blk_addr, uint16_t b
   // UNUSED(buf);
   // UNUSED(blk_addr);
   // UNUSED(blk_len);
-  W25QXX_result_t res;
-  res = w25qxx_write(&w25q64, blk_addr * STORAGE_BLK_SIZ, buf, blk_len * STORAGE_BLK_SIZ);
+  /* 同上：写失败必须让主机知道，否则 PC 端文件系统会以为写入成功而实际丢数据。 */
+  if ((buf == NULL) || (!STORAGE_MEDIUM_READY()) ||
+      (blk_addr >= STORAGE_BLK_NBR) || ((blk_addr + blk_len) > STORAGE_BLK_NBR))
+  {
+    return (USBD_FAIL);
+  }
+
+  if (w25qxx_write(&w25q64, blk_addr * STORAGE_BLK_SIZ,
+                   buf, blk_len * STORAGE_BLK_SIZ) != W25QXX_Ok)
+  {
+    return (USBD_FAIL);
+  }
   return (USBD_OK);
   /* USER CODE END 7 */
 }
@@ -286,6 +323,16 @@ int8_t STORAGE_GetMaxLun_FS(void)
 }
 
 /* USER CODE BEGIN PRIVATE_FUNCTIONS_IMPLEMENTATION */
+
+/**
+  * @brief  返回 USB 是否已被主机枚举为 U 盘
+  * @retval 1: 已配置（PC 正在使用该介质）；0: 未连接或未配置
+  * @note   主循环据此避免在 U 盘连接期间写 Flash（w25qxx_write 的扇区缓冲区不可重入）。
+  */
+uint8_t STORAGE_IsUSBConfigured(void)
+{
+  return (hUsbDeviceFS.dev_state == USBD_STATE_CONFIGURED) ? 1U : 0U;
+}
 
 /* USER CODE END PRIVATE_FUNCTIONS_IMPLEMENTATION */
 

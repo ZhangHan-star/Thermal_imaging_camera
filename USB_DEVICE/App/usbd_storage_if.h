@@ -19,6 +19,7 @@
 /* USER CODE END Header */
 
 /* Define to prevent recursive inclusion -------------------------------------*/
+
 #ifndef __USBD_STORAGE_IF_H__
 #define __USBD_STORAGE_IF_H__
 
@@ -104,7 +105,7 @@ extern USBD_StorageTypeDef USBD_Storage_Interface_fops_FS;
   */
 
 /* USER CODE BEGIN EXPORTED_FUNCTIONS */
-
+uint8_t STORAGE_IsUSBConfigured(void);
 /* USER CODE END EXPORTED_FUNCTIONS */
 
 /**
