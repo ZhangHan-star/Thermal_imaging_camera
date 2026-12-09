@@ -196,6 +196,9 @@ ST7789_WriteCommand(0x11);
     ST7789_WriteCommand (ST7789_INVON);		//	Inversion ON
 		ST7789_WriteCommand (ST7789_SLPOUT);	//	Out of sleep mode
   	ST7789_WriteCommand (ST7789_NORON);		//	Normal Display on
+	/* Clear GRAM before turning the panel on, otherwise the panel shows
+	   whatever was left in GRAM (power-up noise / the previous frame). */
+	ST7789_Fill_Color(BLACK);
   	ST7789_WriteCommand (ST7789_DISPON);	//	Main screen turned on
 
 	ST7789_WriteCommand (0x36);

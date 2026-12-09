@@ -358,28 +358,150 @@ static uint8_t sensor_params_load(void)
   return 1U;
 }
 
+/* ================= 开机画面 =================
+ * 320x240 布局：
+ *   y=36   THERMAL CAMERA        16x26 青色标题（14 字符 x16 = 224 px 居中）
+ *   y=66   副标题                7x10 灰
+ *   y=112  进度条 200x10（外框 + 填充）
+ *   y=136  当前步骤              7x10 白
+ *   y=186  分隔线
+ *   y=196  硬件信息              7x10 灰
+ * 注意：字库只覆盖 ASCII 32~126，这里所有文字都必须是 ASCII。 */
+#define SPLASH_BAR_X   60
+#define SPLASH_BAR_Y   112
+#define SPLASH_BAR_W   200
+#define SPLASH_BAR_H   10
+#define SPLASH_TICK_MS 9      /* 进度条每 1% 停留的毫秒数，越大越慢 */
+
+static uint8_t splash_inited = 0;
+static uint8_t splash_pct    = 0;   /* 进度条当前值 */
+
+/** 居中写一行文字（按字体宽度算起点，超出左边界时贴边） */
+static void splash_text(uint16_t y, const char *s, FontDef font, uint16_t color)
+{
+  int32_t w = (int32_t)strlen(s) * (int32_t)font.width;
+  int32_t x = (320 - w) / 2;
+
+  if (x < 0)
+  {
+    x = 0;
+  }
+  ST7789_WriteString((uint16_t)x, y, s, font, color, BLACK);
+}
+
+/**
+ * @brief 画开机画面的静态部分（标题 / 副标题 / 进度条外框 / 硬件信息）
+ * @note  main() 和 coreapp_init() 都会调用，用 splash_inited 保证只清一次屏。
+ */
+void splash_begin(void)
+{
+  if (splash_inited)
+  {
+    return;
+  }
+  splash_inited = 1;
+  splash_pct    = 0;
+
+  ST7789_Fill_Color(BLACK);
+
+  splash_text(36, "THERMAL CAMERA", Font_16x26, CYAN);
+  splash_text(66, "32x24 IR ARRAY  -  MLX90640", Font_7x10, GRAY);
+
+  ST7789_DrawRectangle(SPLASH_BAR_X, SPLASH_BAR_Y,
+                       (uint16_t)(SPLASH_BAR_X + SPLASH_BAR_W - 1U),
+                       (uint16_t)(SPLASH_BAR_Y + SPLASH_BAR_H - 1U), GRAY);
+  ST7789_Fill(SPLASH_BAR_X + 2, SPLASH_BAR_Y + 2,
+              (uint16_t)(SPLASH_BAR_X + SPLASH_BAR_W - 3U),
+              (uint16_t)(SPLASH_BAR_Y + SPLASH_BAR_H - 3U), BLACK);
+
+  ST7789_Fill(SPLASH_BAR_X, 186,
+              (uint16_t)(SPLASH_BAR_X + SPLASH_BAR_W - 1U), 186, GRAYBLUE);
+  splash_text(196, "STM32F407VET6   DS3231   W25Q64", Font_7x10, GRAY);
+
+  /* 画面已经画好，这时才打开背光：之前面板上的任何内容都不会被看到 */
+  HAL_GPIO_WritePin(ST7789_BLK_GPIO_Port, ST7789_BLK_Pin, GPIO_PIN_SET);
+}
+
+/**
+ * @brief 进度条动画推进到 pct
+ * @note  每 1% 只补画新增的那一小段，然后停 SPLASH_TICK_MS 毫秒，
+ *        这样进度条是"一格一格"走上去的，而不是瞬间跳到位。
+ *        总时长约 100 x SPLASH_TICK_MS。
+ */
+static void splash_bar_animate(uint8_t pct)
+{
+  const uint16_t ix = SPLASH_BAR_X + 2;
+  const uint16_t iy = SPLASH_BAR_Y + 2;
+  const uint16_t iw = SPLASH_BAR_W - 4;
+  const uint16_t ih = SPLASH_BAR_H - 4;
+
+  if (pct > 100U)
+  {
+    pct = 100U;
+  }
+
+  while (splash_pct < pct)
+  {
+    uint16_t x0 = (uint16_t)(ix + (uint32_t)iw * splash_pct / 100U);
+    uint16_t x1 = (uint16_t)(ix + (uint32_t)iw * (splash_pct + 1U) / 100U - 1U);
+
+    splash_pct++;
+    if (x1 >= x0)
+    {
+      ST7789_Fill(x0, iy, x1, (uint16_t)(iy + ih - 1U), CYAN);
+    }
+    HAL_Delay(SPLASH_TICK_MS);
+  }
+}
+
+/** 推进一步：先换状态文字，再让进度条平滑走到目标值 */
+void splash_step(uint8_t pct, const char *msg)
+{
+  ST7789_Fill(0, 134, 319, 150, BLACK);
+  splash_text(136, msg, Font_7x10, WHITE);
+  splash_bar_animate(pct);
+}
+
+/** 初始化失败：进度条整条变红，显示原因并停留 1.5 s */
+static void splash_fail(uint8_t i2c_devices)
+{
+  splash_pct = 100;
+  ST7789_Fill(SPLASH_BAR_X + 2, SPLASH_BAR_Y + 2,
+              (uint16_t)(SPLASH_BAR_X + SPLASH_BAR_W - 3U),
+              (uint16_t)(SPLASH_BAR_Y + SPLASH_BAR_H - 3U), RED);
+
+  ST7789_Fill(0, 132, 319, 168, BLACK);
+  splash_text(134, "MLX90640 NO RESP", Font_11x18, RED);
+
+  /* 0 个应答 = 总线/供电/接线问题；>=1 说明总线上有设备，但读参数失败 */
+  sprintf(str, "I2C DEVICES FOUND: %u", (unsigned)i2c_devices);
+  splash_text(160, str, Font_7x10, GRAY);
+
+  HAL_Delay(1500);
+  ST7789_Fill_Color(BLACK);
+}
+
 void coreapp_init(void)
 {
-  // 初始化MLX90640
-  MLX90640_SetRefreshRate(0x33, SENSOR_REFRESH_RATE); //见 SENSOR_REFRESH_RATE 注释
+  splash_begin();
 
+  /* ---- 1) 传感器 ---- */
+  splash_step(40, "INITIALIZING SENSOR...");
+  MLX90640_SetRefreshRate(0x33, SENSOR_REFRESH_RATE);   /* 见 SENSOR_REFRESH_RATE 注释 */
+
+  splash_step(55, "READING SENSOR EEPROM...");
   sensor_ok = sensor_params_load();
-  if (sensor_ok)
+  if (!sensor_ok)
   {
-    sprintf(str, "MLX90640 Init");
+    splash_fail(i2c2_scan());
+    return;
   }
-  else
-  {
-    /* 扫描总线：0 个应答 = 总线/供电/接线问题；≥1 说明总线上有设备但读参数失败 */
-    sprintf(str, "NO RESP i2c:%u", (unsigned)i2c2_scan());
-  }
-  ST7789_WriteString(0, 72, str, Font_11x18, BLACK, WHITE);
-  // 双线性插值结构体初始化
+
+  /* ---- 2) 插值准备 ---- */
+  splash_step(75, "PREPARING INTERPOLATION...");
   bilinearInterp.numCols = 32;
   bilinearInterp.numRows = 24;
-  bilinearInterp.pData = temp;
-  sprintf(str, "bilinearInterp Init");
-  ST7789_WriteString(0, 90, str, Font_11x18, BLACK, WHITE);
+  bilinearInterp.pData   = temp;
 
   /* 预计算插值坐标（含边界夹紧，避免落到最后一个采样点导致越界读） */
   for (uint16_t w = 0; w < IMAGE_WIDTH; w++)
@@ -387,7 +509,10 @@ void coreapp_init(void)
     float fx = (float)(w / 8.741935f);
     uint8_t xi;
 
-    if (fx > INTERP_XMAX) fx = INTERP_XMAX;
+    if (fx > INTERP_XMAX)
+    {
+      fx = INTERP_XMAX;
+    }
     xi = (uint8_t)fx;
     x_idx[w]  = xi;
     x_frac[w] = fx - (float)xi;
@@ -397,16 +522,18 @@ void coreapp_init(void)
     float fy = (float)(h / 8.826086);
     uint8_t yi;
 
-    if (fy > INTERP_YMAX) fy = INTERP_YMAX;
+    if (fy > INTERP_YMAX)
+    {
+      fy = INTERP_YMAX;
+    }
     yi = (uint8_t)fy;
     y_idx[h]  = yi;
     y_frac[h] = fy - (float)yi;
   }
 
-  sprintf(str, "CoreApp Init");
-  ST7789_WriteString(0, 126, str, Font_11x18, WHITE, BLACK);
-
-  HAL_Delay(1000);
+  /* ---- 3) 就绪 ---- */
+  splash_step(100, "READY - ACQUIRING...");
+  HAL_Delay(250);
 
   ST7789_Fill_Color(BLACK);
 }
@@ -635,6 +762,7 @@ static void render_frame(void)
   sprintf(str, "MAX %4.1f", snap_max);
   ST7789_WriteString((uint16_t)(316 - (int)strlen(str) * 7), 0,
                      str, Font_7x10, BRRED, BLACK);
+
   sprintf(str, "MIN %4.1f", snap_min);
   ST7789_WriteString((uint16_t)(316 - (int)strlen(str) * 7), 10,
                      str, Font_7x10, GBLUE, BLACK);
@@ -656,6 +784,7 @@ static void render_frame(void)
   sprintf(str, "%.0f", snap_max);
   ST7789_WriteString((uint16_t)(316 - (int)strlen(str) * 7), 24,
                      str, Font_7x10, BRRED, BLACK);
+
   sprintf(str, "%.0f", snap_min);
   ST7789_WriteString((uint16_t)(316 - (int)strlen(str) * 7), 202,
                      str, Font_7x10, GBLUE, BLACK);

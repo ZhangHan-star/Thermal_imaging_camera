@@ -101,6 +101,10 @@ int main(void)
   MX_I2C2_Init();
   MX_SPI1_Init();
   MX_FATFS_Init();
+  /* ⚠ CubeMX 会在这里生成 MX_USB_DEVICE_Init()，但它此时早于 MX_SPI2_Init()，
+   *   而且 W25Qxx / FatFs 都还没初始化 —— 主机会把 U 盘认成"请插入磁盘"。
+   *   本工程的 USB 启动放在下面 USER CODE 2 里、Flash 与 FatFs 就绪之后。
+   *   **每次用 CubeMX 重新生成代码后，都要把这一行删掉。** */
   MX_SPI2_Init();
   MX_TIM12_Init();
   MX_USART1_UART_Init();
@@ -114,35 +118,40 @@ int main(void)
   // Writetime(DS3231_MINUTES_REG,21);
   // Writetime(DS3231_SECONDS_REG,00);
 
-  HAL_Delay(100);
+  /* 第一件事先关背光：从复位到开机画面画好之前，面板上不管显示什么
+   * （上一次复位前的残影、复位后的空白）都不会被看到，彻底消掉开机闪屏。
+   * 画面在 splash_begin() 里画完后会自动打开背光。 */
+  HAL_GPIO_WritePin(ST7789_BLK_GPIO_Port, ST7789_BLK_Pin, GPIO_PIN_RESET);
+
+  HAL_Delay(40);
   char buf[256];
   // 初始化屏幕
   ST7789_Init();
-  sprintf(buf, "ST7789 Init");
-  ST7789_WriteString(0, 0, buf, Font_11x18, WHITE, BLACK);
 
-  sprintf(buf, "Start... ");
-  ST7789_WriteString(0, 18, buf, Font_11x18, WHITE, BLACK);
+  /* 亮屏就出开机画面，之后每完成一步初始化就推进进度条 */
+  splash_begin();
 
+  splash_step(8, "INITIALIZING FLASH...");
   w25qxx_init(&w25q64, &hspi2, SPI2_CS_GPIO_Port, SPI2_CS_Pin);
   if (w25q64.device_id != 0x00 && w25q64.device_id != 0xFF) {
-    sprintf(buf, "W25Qxx Init,ID:0x%04x ",w25q64.device_id);
+    sprintf(buf, "FLASH OK - ID 0x%04x", (unsigned)w25q64.device_id);
   }else {
-    sprintf(buf, "W25Qxx Init Failed ");
+    sprintf(buf, "FLASH NOT FOUND");
   }
-  ST7789_WriteString(0, 36, buf, Font_11x18, WHITE, BLACK);
+  splash_step(18, buf);
 
-  HAL_Delay(1000);
+  HAL_Delay(20);   /* 原来是 1000 ms，只是为了让调试字符多停一会儿 */
 
   FRESULT res;
+  splash_step(24, "MOUNTING FATFS...");
   res = f_mount(&USERFatFS, "0:", 1);
   if (res == FR_OK) {
-    sprintf(buf,"Mounted successfully.  ");
+    splash_step(30, "FATFS MOUNTED");
   }
   else {
-    sprintf(buf,"Failed to mount.Error:%d  ", res);
+    sprintf(buf, "FATFS MOUNT FAILED %d", (int)res);
+    splash_step(30, buf);
   }
-  ST7789_WriteString(0, 54, buf, Font_11x18, WHITE, BLACK);
 
   /* USB 必须放在 W25Qxx 与 FatFs 就绪之后再启动：主机枚举完成后会立刻请求分区表，
    * 此时介质若尚未初始化会返回 Not Ready，Windows 便缓存为“请插入磁盘”，

@@ -18,16 +18,16 @@
 /* USER CODE END Header */
 #include "fatfs.h"
 
-/* USER CODE BEGIN Includes */
-#include "DS3231.h"
-/* USER CODE END Includes */
-
 uint8_t retUSER;    /* Return value for USER */
 char USERPath[4];   /* USER logical drive path */
 FATFS USERFatFS;    /* File system object for USER logical drive */
 FIL USERFile;       /* File object for USER */
 
 /* USER CODE BEGIN Variables */
+/* 注意：本文件没有 "USER CODE BEGIN Includes" 块（CubeMX 的 fatfs.c 模板里没有），
+ * 所以 include 放在 Variables 块里 —— 这个块重新生成代码时一定会保留。
+ * 否则 get_fattime() 里用到的 now 会报 "undeclared"。 */
+#include "DS3231.h"
 
 /* USER CODE END Variables */
 
