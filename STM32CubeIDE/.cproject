@@ -61,7 +61,6 @@
 									<listOptionValue builtIn="false" value="../../Bsp/ST7789"/>
 									<listOptionValue builtIn="false" value="../../Bsp/MLX90640/headers"/>
 									<listOptionValue builtIn="false" value="../../Bsp/W25Qxx"/>
-									<listOptionValue builtIn="false" value="../../Lib/Include"/>
 								</option>
 								<inputType id="com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.c.compiler.input.c.720516945" superClass="com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.c.compiler.input.c"/>
 							</tool>
@@ -150,7 +149,6 @@
 									<listOptionValue builtIn="false" value="../../Bsp/ST7789"/>
 									<listOptionValue builtIn="false" value="../../Bsp/MLX90640/headers"/>
 									<listOptionValue builtIn="false" value="../../Bsp/W25Qxx"/>
-									<listOptionValue builtIn="false" value="../../Lib/Include"/>
 								</option>
 								<inputType id="com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.c.compiler.input.c.327591223" superClass="com.st.stm32cube.ide.mcu.gnu.managedbuild.tool.c.compiler.input.c"/>
 							</tool>

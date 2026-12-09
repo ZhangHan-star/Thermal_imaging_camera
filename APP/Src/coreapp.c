@@ -21,7 +21,6 @@
 #include "bmp.h"
 #include "usbd_storage_if.h"
 
-#include "dsp/interpolation_functions.h"
 
 #define DEF_SEG 4    // 插值图像分割显示到屏幕的份数
 #define DEF_MAG 85   // 插值放大倍数（乘以10）
@@ -150,10 +149,6 @@ float max_temp, min_temp;
 
 //插值后图像缓冲区
 uint16_t image_data[272 * 51];
-//临时存储的插值结果
-float temp_interp;
-//临时存储归一化数据
-uint16_t temp_norma;
 
 //共用体，用于将色彩数据转换为16位RGB565格式
 union color {
@@ -165,9 +160,6 @@ union color {
   };
 }union_color_t;
 uint8_t R, G, B;
-
-//双线性插值结构体
-arm_bilinear_interp_instance_f32 bilinearInterp;
 
 //
 static uint8_t save_request = 0;   /* 按了保存键，等这一帧渲染完再执行 */
@@ -508,10 +500,6 @@ void coreapp_init(void)
 
   /* ---- 2) 插值准备 ---- */
   splash_step(75, "PREPARING INTERPOLATION...");
-  bilinearInterp.numCols = 32;
-  bilinearInterp.numRows = 24;
-  bilinearInterp.pData   = temp;
-
   /* 预计算插值坐标（含边界夹紧，避免落到最后一个采样点导致越界读） */
   for (uint16_t w = 0; w < IMAGE_WIDTH; w++)
   {
@@ -1572,7 +1560,6 @@ uint16_t Gray16ToRGB565(uint16_t gray, ColorScheme scheme) {
                 g = SCALE_G;
             }
             else {                      // 黄→红→白
-                uint32_t val = gray - seg3;
                 g = ((65535 - gray) * SCALE_G) >> 14;
                 b = ((gray - seg3) * SCALE_B) >> 14;
                 r = SCALE_R;
