@@ -25,11 +25,6 @@ desktop.ini
 *.bin
 *.s19
 
-# Keil：.uvprojx 里 OutputDirectory / ListingPath 指向的目录与输出镜像
-MDK-ARM/Objects/
-MDK-ARM/Listings/
-Thermal_imaging_camera
-
 # 旧的 CMake 实验残留（工程已不再使用 CMake）
 build/
 
@@ -41,10 +36,5 @@ STM32CubeIDE/.settings/
 # 各人不同的调试启动配置
 *.launch
 
-# ---------- MDK-ARM (Keil) ----------
-# 每人窗口布局不同，且文件里带用户名
-*.uvguix.*
-
 # ---------- 本地文件 ----------
-MDK-ARM.code-workspace
 image/

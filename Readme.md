@@ -54,11 +54,11 @@
 
 ## 💻软件环境
 
-> 2025-12 起，**主开发环境已迁移到 STM32CubeIDE**；MDK-ARM 工程保留但不再维护（见文末“更新记录”）。
+> 2025-12 起，主开发环境迁移到 **STM32CubeIDE**；早期的 Keil5 / VS Code+EIDE 工程（`MDK-ARM/`）已移除，需要的话可从 git 历史里找回。
 
   * **STM32CubeIDE** —— 主开发环境，工程位于 `STM32CubeIDE/`
   * **STM32CubeMX 6.19.0 + STM32Cube FW_F4 V1.28.3** —— 用于生成外设初始化代码
-  * Keil5 / VScode+EIDE —— 早期使用的构建方式，工程位于 `MDK-ARM/`
+  * Keil5 / VS Code+EIDE —— 早期用过，工程已随 `MDK-ARM/` 一起移除（2025-12）
 
 ### 构建步骤
 
@@ -178,6 +178,11 @@ thermal_camera/
   * `9af3ddb` 保存时弹居中提示框（SAVING... / SAVED / SAVE FAILED / USB MODE），
     U 盘连接期间禁止保存
   * `6250ff8` 8 键操作 + 校时界面（长按摇杆 2 秒进入）
+
+**工程清理**
+  * 删除 `MDK-ARM/`（旧 Keil5 + VS Code+EIDE 工程，含一份重复的 CMSIS 头文件）：
+    CubeIDE 有自己的启动文件（`STM32CubeIDE/Application/User/Startup/`），不再依赖它
+  * `.gitignore` 同步去掉 Keil 专有规则（`Objects/` `Listings/` `*.uvguix.*`）
 
 **健壮性**
   * `9af3ddb` 栈 `0x1000` → `0x1800`（MLX90640 的 `ExtractAlphaParameters()` 单帧就要 3408 B，
