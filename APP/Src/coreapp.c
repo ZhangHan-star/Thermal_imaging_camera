@@ -117,8 +117,8 @@ typedef enum {
 
  // 将归一化后的数据转换为适合rgb565格式的色彩数值
 uint16_t Gray16ToRGB565(uint16_t gray, ColorScheme scheme);
-void set_bmp_header(FIL *file, char *FILE_NAME);
-void set_bmp_write_image(FIL *file, uint16_t *image);
+FRESULT set_bmp_header(FIL *file, char *FILE_NAME);
+FRESULT set_bmp_write_image(FIL *file, uint16_t *image);
 
 // MLX90640相关数据
 unsigned short EE[832];
@@ -171,7 +171,29 @@ uint8_t R, G, B;
 arm_bilinear_interp_instance_f32 bilinearInterp;
 
 //
-uint8_t shutter_flag = 0;
+static uint8_t save_request = 0;   /* 按了保存键，等这一帧渲染完再执行 */
+static uint8_t btn_ok_prev = 0;    /* 按键上一次的状态（用于边沿检测） */
+static uint8_t btn_lf_prev = 0;
+static uint8_t btn_rg_prev = 0;
+
+/**
+ * @brief 按键边沿检测：只在"按下去那一下"返回 1
+ * @note  原来直接判电平，按住不放时每帧都会触发一次（6 fps 下就是每秒 6 次），
+ *        保存时更糟：保存本身要 1 秒，期间按键还按着，会连存好几张。
+ *        主循环 166 ms 一轮，天然带消抖，不用额外延时。
+ */
+static uint8_t btn_press_edge(GPIO_TypeDef *port, uint16_t pin, uint8_t *prev)
+{
+  uint8_t now = (HAL_GPIO_ReadPin(port, pin) == GPIO_PIN_RESET) ? 1U : 0U;
+
+  if (now && (*prev == 0U))
+  {
+    *prev = now;
+    return 1;
+  }
+  *prev = now;
+  return 0;
+}
 FIL bmp_file;
 uint8_t color_flag = 0;//色彩方案选择标志位
 uint16_t spike_cnt = 0;//本帧被"尖峰抑制"替换掉的像素数（诊断用）
@@ -861,16 +883,6 @@ static void render_frame(void)
       }
 
       ST7789_DrawImage(0, n * 51 + 20, 272, 51, image_data);
-
-      if (shutter_flag == 1)
-      {
-        /* 只有要存 BMP 时才把字节序换回去（BMP 是小端），不存图时省掉这 1.4 万次循环 */
-        for (uint16_t i = 0; i < 13872; i++)
-        {
-          image_data[i] = (uint16_t)((image_data[i] << 8) | (image_data[i] >> 8));
-        }
-        set_bmp_write_image(&bmp_file, image_data);
-      }
     }
   }
   /* ---- 中心十字准星：图像中心 (136,122)，画在图像之上 ----
@@ -888,6 +900,112 @@ static void render_frame(void)
   ST7789_Fill(135, 127, 137, 136, WHITE);   /* 下臂 */
 }
 
+
+/**
+ * @brief 把一段（51 行）伪彩图像渲染进 image_data，字节序按 BMP（小端）准备
+ * @note  与屏幕渲染用的是同一套坐标表和调色板，只是不做字节交换。
+ */
+static void render_segment_bmp(const float *src, float tmin, float inv_span, uint8_t seg)
+{
+  for (uint16_t h = 0; h < 51U; h++)
+  {
+    uint16_t gy  = (uint16_t)(h + seg * 51U);
+    uint8_t  yi  = y_idx[gy];
+    float    yf  = y_frac[gy];
+    const float *row0 = &src[(uint16_t)yi * 32];
+    const float *row1 = row0 + 32;
+    uint16_t *dst = &image_data[h * 272];
+
+    for (uint16_t w = 0; w < 272U; w++)
+    {
+      uint8_t xi = x_idx[w];
+      float   xf = x_frac[w];
+      float   top = row0[xi] + (row0[xi + 1] - row0[xi]) * xf;
+      float   bot = row1[xi] + (row1[xi + 1] - row1[xi]) * xf;
+      float   v   = top + (bot - top) * yf;
+      uint16_t norm = (uint16_t)((v - tmin) * inv_span);
+
+      dst[w] = palette_lut[norm >> 8];   /* 小端，BMP 直接可用 */
+    }
+  }
+}
+
+/* ---- 保存时的提示框 ----
+ * 范围必须完全落在热力图区域内（x=0..271, y=20..223）：
+ * 屏幕 x=272..279 是热力图右边缘到色标之间的 8 px 空隙，渲染时从来没人画它，
+ * 提示框要是伸进去，那一截边框会一直留在屏上（下一帧覆盖不到）。 */
+#define TOAST_X0  20
+#define TOAST_Y0  96
+#define TOAST_X1  251
+#define TOAST_Y1  143
+/* 文字必须按"框的中心"对齐，不能按屏幕中心（320/2=160）——
+ * 框中心是 135，差 25 px，会明显偏右。 */
+#define TOAST_W   (TOAST_X1 - TOAST_X0 + 1)
+#define TOAST_CX  (TOAST_X0 + TOAST_W / 2)
+
+/**
+ * @brief 屏幕中央弹一个提示框
+ * @note  只画一次：下一帧的正常渲染会把整块区域覆盖，不需要手动清除。
+ *        两行文字都用位图字体，只能是 ASCII。
+ */
+static void ui_toast(const char *title, const char *sub, uint16_t color)
+{
+  uint16_t x;
+
+  ST7789_Fill(TOAST_X0, TOAST_Y0, TOAST_X1, TOAST_Y1, BLACK);
+  ST7789_DrawRectangle(TOAST_X0, TOAST_Y0, TOAST_X1, TOAST_Y1, color);
+
+  x = (uint16_t)(TOAST_CX - (int)strlen(title) * 11 / 2);
+  ST7789_WriteString(x, TOAST_Y0 + 7, title, Font_11x18, color, BLACK);
+
+  if ((sub != NULL) && (sub[0] != '\0'))
+  {
+    x = (uint16_t)(TOAST_CX - (int)strlen(sub) * 7 / 2);
+    ST7789_WriteString(x, TOAST_Y0 + 30, sub, Font_7x10, GRAY, BLACK);
+  }
+}
+
+/**
+ * @brief 把当前这一帧（temp[] / snap_*）存成 BMP
+ * @note  只能在 PC 没挂载这个盘的时候调用：MSC 下主机缓存着 FAT/目录扇区，
+ *        设备侧再写同一个文件系统会让两边不一致。
+ */
+static void save_current_frame(void)
+{
+  char file_name[16];
+  float span = snap_max - snap_min;
+  float inv  = (span > 0.05f) ? (65535.0f / span) : 0.0f;
+  FRESULT res;
+
+  sprintf(file_name, "%02d%02d%02d.bmp", now.hour, now.min, now.sec);
+  ui_toast("SAVING...", file_name, WHITE);
+
+  res = set_bmp_header(&bmp_file, file_name);
+  if (res == FR_OK)
+  {
+    for (uint8_t n = 0; n < 4U; n++)
+    {
+      render_segment_bmp(temp, snap_min, inv, n);
+      res = set_bmp_write_image(&bmp_file, image_data);
+      if (res != FR_OK)
+      {
+        break;
+      }
+    }
+    (void)f_close(&bmp_file);
+  }
+
+  if (res == FR_OK)
+  {
+    ui_toast("SAVED", file_name, GREEN);
+  }
+  else
+  {
+    sprintf(file_name, "FRESULT %d", (int)res);
+    ui_toast("SAVE FAILED", file_name, RED);
+  }
+  HAL_Delay(700);
+}
 
 void coreapp_loop(void)
 {
@@ -933,30 +1051,25 @@ void coreapp_loop(void)
 
   get_time();
 
-  //色彩映射选择
-  if (HAL_GPIO_ReadPin(SW2_LF_GPIO_Port, SW2_LF_Pin) == GPIO_PIN_RESET){
+  //色彩映射选择（边沿触发：按住不放只会切换一次）
+  if (btn_press_edge(SW2_LF_GPIO_Port, SW2_LF_Pin, &btn_lf_prev))
+  {
     color_flag++;
-    if(color_flag >= COLOR_SCHEME_MAX)color_flag = 0;
-  }else if (HAL_GPIO_ReadPin(SW2_RG_GPIO_Port, SW2_RG_Pin) == GPIO_PIN_RESET)
+    if (color_flag >= COLOR_SCHEME_MAX) color_flag = 0;
+  }
+  if (btn_press_edge(SW2_RG_GPIO_Port, SW2_RG_Pin, &btn_rg_prev))
   {
     color_flag--;
-    if(color_flag >= COLOR_SCHEME_MAX)color_flag = 2;
+    if (color_flag >= COLOR_SCHEME_MAX) color_flag = 2;
   }
 
-  if (HAL_GPIO_ReadPin(SW_OK_GPIO_Port, SW_OK_Pin) == GPIO_PIN_RESET){
-    /* PC 已枚举为 U 盘时不要写 Flash：主循环的写操作会被 USB 中断打断，
-     * 而 w25qxx_write() 内部的 4 KB 扇区缓冲区是静态的、不可重入，会造成数据错乱。
-     * 这也是原 Readme 里“连接PC时读写冲突”的根因。 */
-    if (STORAGE_IsUSBConfigured()) {
-      ST7789_WriteString(0, 100, "USB connected, skip save", Font_11x18, RED, BLACK);
-      HAL_Delay(800);
-    } else {
-      shutter_flag = 1;
-      char file_name[15];
-      /* 用 %02d 补零：原来 %2d 会产生 " 9 5 3.bmp" 这种带空格的名字，
-       * 而 FatFs 此时是 8.3 短文件名模式，空格会被裁掉、结果长度不定。 */
-      sprintf(file_name, "%02d%02d%02d.bmp", now.hour, now.min, now.sec);
-      set_bmp_header(&bmp_file, file_name);
+  if (btn_press_edge(SW_OK_GPIO_Port, SW_OK_Pin, &btn_ok_prev))
+  {
+    /* 这里只记一个请求：真正的保存放到这一帧渲染之后执行，
+     * 否则提示框会被紧接着的渲染立刻盖掉。 */
+    if (frame_ready)
+    {
+      save_request = 1;
     }
   }
 
@@ -1006,6 +1119,28 @@ void coreapp_loop(void)
    * 否则一个尖峰就会把整幅伪彩的色阶拉偏（画面整体变暗、只剩一个亮点）。 */
   spike_cnt = suppress_spikes(raw_data, SPIKE_LIMIT_C);
 
+  /* ---- 帧合理性检查：整帧跑飞就丢弃，屏幕保持上一帧 ----
+   * 必须放在运动估计之前：否则坏帧会先把 prev_buf 污染掉，
+   * 下一帧的运动强度就是拿坏数据当基准算的，可能误判成静止或剧烈运动。 */
+  {
+    float mean = 0.0f;
+    float jump;
+
+    for (uint16_t i = 0; i < 768; i++)
+    {
+      mean += raw_data[i];
+    }
+    mean /= 768.0f;
+
+    jump = (mean > prev_mean_temp) ? (mean - prev_mean_temp) : (prev_mean_temp - mean);
+    if (mean_valid && (jump > FRAME_MEAN_JUMP_C))
+    {
+      return;   /* 这一帧不可信：不更新 temp[]/snap_*，屏幕上保留上一帧 */
+    }
+    prev_mean_temp = mean;
+    mean_valid     = 1;
+  }
+
   /* ---- 运动自适应：这一帧显示"合并图"还是"单子页重建图" ----
    * 合并图分辨率最高，但两半仍相隔一个子页周期（16 Hz 下约 62.5 ms），
    * 相机移动较快时还是会被撕成棋盘；重建图只用最新那个子页，整幅图来自同一时刻。 */
@@ -1030,26 +1165,6 @@ void coreapp_loop(void)
 
     memcpy(prev_buf, raw_data, sizeof(prev_buf));
     prev_valid = 1;
-  }
-
-  /* ---- 帧合理性检查：整帧跑飞就丢弃，屏幕保持上一帧 ---- */
-  {
-    float mean = 0.0f;
-    float jump;
-
-    for (uint16_t i = 0; i < 768; i++)
-    {
-      mean += disp[i];
-    }
-    mean /= 768.0f;
-
-    jump = (mean > prev_mean_temp) ? (mean - prev_mean_temp) : (prev_mean_temp - mean);
-    if (mean_valid && (jump > FRAME_MEAN_JUMP_C))
-    {
-      return;   /* 这一帧不可信：不更新 temp[]/snap_*，屏幕上保留上一帧 */
-    }
-    prev_mean_temp = mean;
-    mean_valid     = 1;
   }
 
   //计算温度最大最小值
@@ -1102,12 +1217,22 @@ void coreapp_loop(void)
   ST7789_WriteString(150, 228, str, Font_7x10, GRAY, BLACK);
 #endif
 
-  if(shutter_flag == 1){
-    f_close(&bmp_file);
-    sprintf(str,"Save Success!");
-    ST7789_WriteString(0, 100, str, Font_11x18, WHITE, BLACK);
-    HAL_Delay(1000);
-    shutter_flag = 0;
+  /* ---- 保存请求：放在渲染之后处理，提示框才看得见 ---- */
+  if (save_request)
+  {
+    save_request = 0;
+
+    if (STORAGE_IsUSBConfigured())
+    {
+      /* U 盘模式下不往 Flash 写：PC 的驱动缓存里存着 FAT/目录扇区，
+       * 设备侧再写同一个文件系统，主机的缓存就过期了。 */
+      ui_toast("USB MODE", "SAVE DISABLED", YELLOW);
+      HAL_Delay(900);
+    }
+    else
+    {
+      save_current_frame();
+    }
   }
 }
 
@@ -1188,25 +1313,16 @@ uint16_t Gray16ToRGB565(uint16_t gray, ColorScheme scheme) {
     return (r << 11) | (g << 5) | b;
 }
 
-void set_bmp_header(FIL *file, char *FILE_NAME)
+FRESULT set_bmp_header(FIL *file, char *FILE_NAME)
 {
   FRESULT res;
   bmp_all_header_t bmp;
-  UINT bytes_written;  // 写入的字节数
-  UINT bytes_read;     // 读取的字节数
-  char read_buffer[100];  // 读取缓冲区
-  char str[256];
+  UINT bytes_written;
 
   res = f_open(file, FILE_NAME, FA_WRITE | FA_CREATE_ALWAYS);
-  if (res == FR_OK) {
-    sprintf(str,"File created successfully.");
-    ST7789_WriteString(0,100,str,Font_11x18,WHITE,BLACK);
-  } else {
-    sprintf(str,"Failed to create file.Error:%d",res);
-    ST7789_WriteString(0,100,str,Font_11x18,WHITE,BLACK);
-    shutter_flag = 0;
-    HAL_Delay(1000);
-    return;
+  if (res != FR_OK)
+  {
+    return res;
   }
 
   bmp.file_header.bfType = 0x4D42;
@@ -1230,12 +1346,12 @@ void set_bmp_header(FIL *file, char *FILE_NAME)
   bmp.info_header.biClrUsed = 0;
 
   bmp.RGB565_mask[0].rgbBlue = 0;
-  bmp.RGB565_mask[0].rgbGreen =0xF8;
+  bmp.RGB565_mask[0].rgbGreen = 0xF8;
   bmp.RGB565_mask[0].rgbRed = 0;
   bmp.RGB565_mask[0].rgbReserved = 0;
 
-  bmp.RGB565_mask[1].rgbBlue = 0XE0;
-  bmp.RGB565_mask[1].rgbGreen = 0X07;
+  bmp.RGB565_mask[1].rgbBlue = 0xE0;
+  bmp.RGB565_mask[1].rgbGreen = 0x07;
   bmp.RGB565_mask[1].rgbRed = 0;
   bmp.RGB565_mask[1].rgbReserved = 0;
 
@@ -1245,35 +1361,28 @@ void set_bmp_header(FIL *file, char *FILE_NAME)
   bmp.RGB565_mask[2].rgbReserved = 0;
 
   res = f_write(file, &bmp, sizeof(bmp), &bytes_written);
-  if (res == FR_OK) {
-    sprintf(str,"File written successfully.");
-    ST7789_WriteString(0,118,str, Font_11x18, WHITE, BLACK);
-  } else {
-    sprintf(str,"Failed to write file.Error:%d",res);
-    ST7789_WriteString(0,118,str, Font_11x18, WHITE, BLACK);
-    shutter_flag = 0;
-    f_close(file);
-    HAL_Delay(1000);
-    return;
+  if (res != FR_OK)
+  {
+    (void)f_close(file);
+    return res;
   }
+
+  res = (bytes_written == sizeof(bmp)) ? FR_OK : FR_DISK_ERR;
+  if (res != FR_OK)
+  {
+    (void)f_close(file);
+  }
+  return res;
 }
 
-void set_bmp_write_image(FIL *file, uint16_t *image)
+FRESULT set_bmp_write_image(FIL *file, uint16_t *image)
 {
-  UINT bytes_written;  // 写入的字节数
-  FRESULT res;
-  res = f_write(file, image, 272 * 51 * 2, &bytes_written);
-  if (res == FR_OK)
-  {
-    sprintf(str,"Write file successfully.");
-    ST7789_WriteString(0,136,str, Font_11x18, WHITE, BLACK);
-  } else{
-    sprintf(str,"Failed to write file.Error:%d",res);
-    ST7789_WriteString(0,136,str, Font_11x18, WHITE, BLACK);
-    f_close(file);
-    shutter_flag = 0;
-    HAL_Delay(1000);
-    return;
-  }
+  UINT bytes_written;
+  FRESULT res = f_write(file, image, 272 * 51 * 2, &bytes_written);
 
+  if ((res == FR_OK) && (bytes_written != (UINT)(272U * 51U * 2U)))
+  {
+    res = FR_DISK_ERR;   /* 短写同样算失败 */
+  }
+  return res;
 }

@@ -40,7 +40,12 @@ ENTRY(Reset_Handler)
 _estack = ORIGIN(RAM) + LENGTH(RAM); /* end of "RAM" Ram type memory */
 
 _Min_Heap_Size = 0x2000; /* required amount of heap */
-_Min_Stack_Size = 0x1000; /* required amount of stack */
+/* 栈从 0x1000 提到 0x1800：MLX90640 的 ExtractAlphaParameters() 单独就要
+ * 3408 B 栈帧，加上 main/coreapp_init/sensor_params_load 的调用链约 3776 B，
+ * 原来 4 KB 只剩 320 B 余量，再来个中断就可能溢出（-fstack-usage 实测）。
+ * 注意：.ioc 里 ProjectManager.StackSize 也要同步改成 0x1800，否则 CubeMX
+ * 重新生成代码时会把这里改回去。 */
+_Min_Stack_Size = 0x1800; /* required amount of stack */
 
 /* Memories definition */
 MEMORY
