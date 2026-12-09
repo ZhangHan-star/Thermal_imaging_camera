@@ -84,6 +84,12 @@
  * 代价：刷新率越高积分时间越短、噪声越大（32 Hz 约为 16 Hz 的 1.4 倍）。 */
 #define SENSOR_REFRESH_RATE 5
 
+/* 整帧合理性门限：偶发的一整帧坏数据（I2C 位翻转、从机瞬时抖动）会让全屏温度和
+ * MAX/MIN 一起跑飞。用"整帧平均温度相对上一帧的跳变"判定，超过就丢弃这一帧，
+ * 屏幕上继续显示上一帧，下一帧自然恢复。热像仪的真实场景平均温度不会在 125 ms
+ * 内跳变十几度，所以这个门限不会误杀正常画面。 */
+#define FRAME_MEAN_JUMP_C   15.0f
+
 /* ---------------- 界面布局（像素） ----------------
  * 320x240 屏：顶部状态栏 y=0..19，图像 y=20..223（272x204），底部状态栏 y=224..239，
  * 右侧 x=272..319 空带放温度色标。注意任何画在 y>=20 的字都会被图像盖住。 */
@@ -181,6 +187,10 @@ static float   y_frac[IMAGE_HEIGHT]; //行方向小数权重 0..1
 
 static uint16_t palette_lut[256];    //调色板查找表（256 级），配色切换时重建
 static uint8_t  palette_scheme = 0xFF;
+
+/* 帧合理性检查用：上一帧的平均温度 */
+static float   prev_mean_temp = 0.0f;
+static uint8_t mean_valid     = 0;
 
 /* 上一帧（temp[] 里那一帧）的统计量：渲染发生在下一轮循环，必须跟着一起存 */
 static float   snap_max = 0.0f;
@@ -756,13 +766,18 @@ static void render_frame(void)
 
   /* 中心点温度：屏幕 (136,102) 对应温度阵列 (行11.5, 列15.5)，
    * 翻转后温度行 11 来自 raw_data 行 23-11=12，列取 16。 */
+  /* 先擦后写：这些温度是右对齐/定宽显示的，数值位数一变起点就移动，
+   * 不擦的话 100.0 变回 35.0 时最左边那个 '1' 会一直留在屏上。 */
+  ST7789_Fill(104, 1, 186, 18, BLACK);
   sprintf(str, "C %4.1f", snap_ctr);
   ST7789_WriteString(104, 1, str, Font_11x18, YELLOW, BLACK);
 
+  ST7789_Fill(240, 0, 319, 9, BLACK);
   sprintf(str, "MAX %4.1f", snap_max);
   ST7789_WriteString((uint16_t)(316 - (int)strlen(str) * 7), 0,
                      str, Font_7x10, BRRED, BLACK);
 
+  ST7789_Fill(240, 10, 319, 19, BLACK);
   sprintf(str, "MIN %4.1f", snap_min);
   ST7789_WriteString((uint16_t)(316 - (int)strlen(str) * 7), 10,
                      str, Font_7x10, GBLUE, BLACK);
@@ -781,10 +796,12 @@ static void render_frame(void)
   }
   ST7789_DrawImage(CSCALE_X, CSCALE_Y, CSCALE_W, CSCALE_H, cscale_buf);
 
+  ST7789_Fill(292, 24, 319, 33, BLACK);
   sprintf(str, "%.0f", snap_max);
   ST7789_WriteString((uint16_t)(316 - (int)strlen(str) * 7), 24,
                      str, Font_7x10, BRRED, BLACK);
 
+  ST7789_Fill(292, 202, 319, 211, BLACK);
   sprintf(str, "%.0f", snap_min);
   ST7789_WriteString((uint16_t)(316 - (int)strlen(str) * 7), 202,
                      str, Font_7x10, GBLUE, BLACK);
@@ -807,6 +824,7 @@ static void render_frame(void)
       break;
   }
 
+  ST7789_Fill(268, 228, 319, 237, BLACK);
   sprintf(str, "%ufps", (unsigned)fps_value);
   ST7789_WriteString((uint16_t)(316 - (int)strlen(str) * 7), 228,
                      str, Font_7x10, GRAY, BLACK);
@@ -1012,6 +1030,26 @@ void coreapp_loop(void)
 
     memcpy(prev_buf, raw_data, sizeof(prev_buf));
     prev_valid = 1;
+  }
+
+  /* ---- 帧合理性检查：整帧跑飞就丢弃，屏幕保持上一帧 ---- */
+  {
+    float mean = 0.0f;
+    float jump;
+
+    for (uint16_t i = 0; i < 768; i++)
+    {
+      mean += disp[i];
+    }
+    mean /= 768.0f;
+
+    jump = (mean > prev_mean_temp) ? (mean - prev_mean_temp) : (prev_mean_temp - mean);
+    if (mean_valid && (jump > FRAME_MEAN_JUMP_C))
+    {
+      return;   /* 这一帧不可信：不更新 temp[]/snap_*，屏幕上保留上一帧 */
+    }
+    prev_mean_temp = mean;
+    mean_valid     = 1;
   }
 
   //计算温度最大最小值
