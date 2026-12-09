@@ -219,3 +219,4 @@ Thermal_imaging_camera/
 ## 联系方式
 
   * **GitHub 项目主页** ：[[Thermal_imaging_camera](https://github.com/ZhangHan-star/Thermal_imaging_camera)]
+  * **立创开源硬件平台** ：[[热成像相机](https://oshwhub.com/star.deer/re-cheng-xiang-xiang-ji)]
