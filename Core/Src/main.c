@@ -101,10 +101,7 @@ int main(void)
   MX_I2C2_Init();
   MX_SPI1_Init();
   MX_FATFS_Init();
-  /* ⚠ CubeMX 会在这里生成 MX_USB_DEVICE_Init()，但它此时早于 MX_SPI2_Init()，
-   *   而且 W25Qxx / FatFs 都还没初始化 —— 主机会把 U 盘认成"请插入磁盘"。
-   *   本工程的 USB 启动放在下面 USER CODE 2 里、Flash 与 FatFs 就绪之后。
-   *   **每次用 CubeMX 重新生成代码后，都要把这一行删掉。** */
+  MX_USB_DEVICE_Init();
   MX_SPI2_Init();
   MX_TIM12_Init();
   MX_USART1_UART_Init();

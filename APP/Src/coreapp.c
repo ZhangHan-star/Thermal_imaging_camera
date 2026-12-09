@@ -19,7 +19,6 @@
 #include "MLX90640_API.h"
 #include "DS3231.h"
 #include "bmp.h"
-#include "DS3231.h"
 #include "usbd_storage_if.h"
 
 #include "dsp/interpolation_functions.h"
@@ -172,28 +171,6 @@ arm_bilinear_interp_instance_f32 bilinearInterp;
 
 //
 static uint8_t save_request = 0;   /* 按了保存键，等这一帧渲染完再执行 */
-static uint8_t btn_ok_prev = 0;    /* 按键上一次的状态（用于边沿检测） */
-static uint8_t btn_lf_prev = 0;
-static uint8_t btn_rg_prev = 0;
-
-/**
- * @brief 按键边沿检测：只在"按下去那一下"返回 1
- * @note  原来直接判电平，按住不放时每帧都会触发一次（6 fps 下就是每秒 6 次），
- *        保存时更糟：保存本身要 1 秒，期间按键还按着，会连存好几张。
- *        主循环 166 ms 一轮，天然带消抖，不用额外延时。
- */
-static uint8_t btn_press_edge(GPIO_TypeDef *port, uint16_t pin, uint8_t *prev)
-{
-  uint8_t now = (HAL_GPIO_ReadPin(port, pin) == GPIO_PIN_RESET) ? 1U : 0U;
-
-  if (now && (*prev == 0U))
-  {
-    *prev = now;
-    return 1;
-  }
-  *prev = now;
-  return 0;
-}
 FIL bmp_file;
 uint8_t color_flag = 0;//色彩方案选择标志位
 uint16_t spike_cnt = 0;//本帧被"尖峰抑制"替换掉的像素数（诊断用）
@@ -1007,6 +984,325 @@ static void save_current_frame(void)
   HAL_Delay(700);
 }
 
+/* ================= 按键（1 kHz 扫描，在 SysTick 里调用） =================
+ * 硬件两套开关，共 8 个信号，经 10k 串阻接在 PD0~PD7，MCU 内部上拉、按下接地：
+ *   摇杆 SW3：左 / 按下 / 右     五向 SW4~SW8：↑ → 中 ↓ ←
+ *     PD0 SW2_RG 摇杆右    PD1 SW2_OK 摇杆按下   PD2 SW2_LF 摇杆左
+ *     PD3 SW_UP  五向↑     PD4 SW_RG  五向→      PD5 SW_OK  五向中
+ *     PD6 SW_DW  五向↓     PD7 SW_LF  五向←
+ * 主循环只有 6 fps，直接在循环里判电平会漏掉 100~150 ms 的短按，
+ * 所以统一在 SysTick（1 ms）里扫描，主循环只取事件。 */
+#define BTN_ROCK_L   0
+#define BTN_ROCK_R   1
+#define BTN_ROCK_P   2
+#define BTN_UP       3
+#define BTN_RIGHT    4
+#define BTN_CENTER   5
+#define BTN_DOWN     6
+#define BTN_LEFT     7
+#define BTN_COUNT    8
+
+#define BTN_LONG_MS       800U    /* 普通长按 */
+#define BTN_VLONG_MS      2000U   /* 超长按：进入校时用，防误触 */
+#define BTN_REPEAT_DELAY  600U    /* 按住多久开始连发 */
+#define BTN_REPEAT_MS     120U    /* 连发间隔 */
+
+typedef struct
+{
+  GPIO_TypeDef *port;
+  uint16_t      pin;
+  uint16_t      hold_ms;
+  uint8_t       down;
+  uint8_t       long_sent;
+  uint8_t       evt_short;
+  uint8_t       evt_long;
+  uint8_t       evt_vlong;
+  uint8_t       evt_repeat;
+} btn_t;
+
+static btn_t btns[BTN_COUNT] =
+{
+  { SW2_LF_GPIO_Port, SW2_LF_Pin, 0, 0, 0, 0, 0, 0, 0 },   /* 摇杆左 */
+  { SW2_RG_GPIO_Port, SW2_RG_Pin, 0, 0, 0, 0, 0, 0, 0 },   /* 摇杆右 */
+  { SW2_OK_GPIO_Port, SW2_OK_Pin, 0, 0, 0, 0, 0, 0, 0 },   /* 摇杆按下 */
+  { SW_UP_GPIO_Port,  SW_UP_Pin,  0, 0, 0, 0, 0, 0, 0 },   /* 五向 ↑ */
+  { SW_RG_GPIO_Port,  SW_RG_Pin,  0, 0, 0, 0, 0, 0, 0 },   /* 五向 → */
+  { SW_OK_GPIO_Port,  SW_OK_Pin,  0, 0, 0, 0, 0, 0, 0 },   /* 五向 中 */
+  { SW_DW_GPIO_Port,  SW_DW_Pin,  0, 0, 0, 0, 0, 0, 0 },   /* 五向 ↓ */
+  { SW_LF_GPIO_Port,  SW_LF_Pin,  0, 0, 0, 0, 0, 0, 0 },   /* 五向 ← */
+};
+
+/** 1 ms 周期调用（SysTick_Handler） */
+void btn_scan_isr(void)
+{
+  for (uint8_t i = 0; i < BTN_COUNT; i++)
+  {
+    btn_t  *b   = &btns[i];
+    uint8_t now = (HAL_GPIO_ReadPin(b->port, b->pin) == GPIO_PIN_RESET) ? 1U : 0U;
+
+    if (now)
+    {
+      if (!b->down)
+      {
+        b->down      = 1;
+        b->hold_ms   = 0;
+        b->long_sent = 0;
+      }
+      else if (b->hold_ms < 0xFFF0U)
+      {
+        b->hold_ms++;
+
+        if (!b->long_sent && (b->hold_ms >= BTN_LONG_MS))
+        {
+          b->long_sent = 1;
+          b->evt_long  = 1;
+        }
+        else if (b->long_sent)
+        {
+          if (b->hold_ms >= BTN_VLONG_MS)
+          {
+            b->evt_vlong = 1;
+          }
+          if ((b->hold_ms >= BTN_REPEAT_DELAY) &&
+              (((b->hold_ms - BTN_REPEAT_DELAY) % BTN_REPEAT_MS) == 0U))
+          {
+            b->evt_repeat = 1;
+          }
+        }
+      }
+    }
+    else if (b->down)
+    {
+      b->down = 0;
+      if (!b->long_sent)
+      {
+        b->evt_short = 1;
+      }
+    }
+  }
+}
+
+/* 事件"取走即清零"（ISR 写、主循环读，偶尔丢一个边沿不影响操作） */
+static uint8_t btn_short(uint8_t i)  { uint8_t e = btns[i].evt_short;  btns[i].evt_short  = 0; return e; }
+static uint8_t btn_vlong(uint8_t i)  { uint8_t e = btns[i].evt_vlong;  btns[i].evt_vlong  = 0; return e; }
+static uint8_t btn_repeat(uint8_t i) { uint8_t e = btns[i].evt_repeat; btns[i].evt_repeat = 0; return e; }
+
+/** 清空所有待处理事件（切换模式时用，避免旧事件残留导致误动作） */
+static void btn_flush(void)
+{
+  for (uint8_t i = 0; i < BTN_COUNT; i++)
+  {
+    btns[i].evt_short  = 0;
+    btns[i].evt_long   = 0;
+    btns[i].evt_vlong  = 0;
+    btns[i].evt_repeat = 0;
+  }
+}
+
+/* ================= 校时界面 =================
+ * 操作：← / → 选字段，↑ / ↓ 改数值（按住连发），中键保存退出，摇杆按下取消。 */
+#define SET_FIELDS  6U      /* 年 月 日 时 分 秒 */
+
+static uint8_t  set_mode  = 0;
+static uint8_t  set_field = 0;
+static uint16_t set_year;
+static uint8_t  set_mon, set_day, set_hour, set_min, set_sec;
+
+/** 某年某月有多少天 */
+static uint8_t days_in_month(uint16_t year, uint8_t mon)
+{
+  static const uint8_t d[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  uint8_t r = d[(mon - 1U) % 12U];
+
+  if ((mon == 2U) && (year % 4U == 0U) && ((year % 100U != 0U) || (year % 400U == 0U)))
+  {
+    r = 29;
+  }
+  return r;
+}
+
+/** 画一个字段：选中时黄色 + 下划线 */
+static void set_field_draw(uint16_t x, uint16_t y, const char *s, uint8_t active)
+{
+  ST7789_WriteString(x, y, s, Font_11x18, active ? YELLOW : WHITE, BLACK);
+
+  if (active)
+  {
+    ST7789_Fill(x, (uint16_t)(y + 20),
+                (uint16_t)(x + (uint16_t)strlen(s) * 11U - 1U),
+                (uint16_t)(y + 21), YELLOW);
+  }
+}
+
+/** 重画日期行 + 时间行（只擦这两行，整屏不清，避免闪烁） */
+static void set_draw_lines(void)
+{
+  char     buf[8];
+  uint16_t x;
+
+  ST7789_Fill(100, 96, 222, 122, BLACK);
+  x = 105;
+  sprintf(buf, "%04u", (unsigned)set_year);
+  set_field_draw(x, 96, buf, (uint8_t)(set_field == 0U)); x += 4U * 11U;
+  set_field_draw(x, 96, "-", 0);                          x += 11U;
+  sprintf(buf, "%02u", (unsigned)set_mon);
+  set_field_draw(x, 96, buf, (uint8_t)(set_field == 1U)); x += 2U * 11U;
+  set_field_draw(x, 96, "-", 0);                          x += 11U;
+  sprintf(buf, "%02u", (unsigned)set_day);
+  set_field_draw(x, 96, buf, (uint8_t)(set_field == 2U));
+
+  ST7789_Fill(110, 140, 212, 166, BLACK);
+  x = 116;
+  sprintf(buf, "%02u", (unsigned)set_hour);
+  set_field_draw(x, 140, buf, (uint8_t)(set_field == 3U)); x += 2U * 11U;
+  set_field_draw(x, 140, ":", 0);                          x += 11U;
+  sprintf(buf, "%02u", (unsigned)set_min);
+  set_field_draw(x, 140, buf, (uint8_t)(set_field == 4U)); x += 2U * 11U;
+  set_field_draw(x, 140, ":", 0);                          x += 11U;
+  sprintf(buf, "%02u", (unsigned)set_sec);
+  set_field_draw(x, 140, buf, (uint8_t)(set_field == 5U));
+}
+
+/** 当前字段 ±1（带上下界回绕） */
+static void set_adjust(int8_t delta)
+{
+  uint16_t lo, hi;
+
+  switch (set_field)
+  {
+    case 0: lo = 2000U; hi = 2099U; break;
+    case 1: lo = 1U;    hi = 12U;   break;
+    case 2: lo = 1U;    hi = days_in_month(set_year, set_mon); break;
+    case 3: lo = 0U;    hi = 23U;   break;
+    default: lo = 0U;   hi = 59U;   break;
+  }
+
+  switch (set_field)
+  {
+    case 0:
+      set_year = (delta > 0) ? ((set_year >= hi) ? (uint16_t)lo : (uint16_t)(set_year + 1U))
+                             : ((set_year <= lo) ? (uint16_t)hi : (uint16_t)(set_year - 1U));
+      break;
+    case 1:
+      set_mon = (delta > 0) ? ((set_mon >= (uint8_t)hi) ? (uint8_t)lo : (uint8_t)(set_mon + 1U))
+                            : ((set_mon <= (uint8_t)lo) ? (uint8_t)hi : (uint8_t)(set_mon - 1U));
+      break;
+    case 2:
+      set_day = (delta > 0) ? ((set_day >= (uint8_t)hi) ? (uint8_t)lo : (uint8_t)(set_day + 1U))
+                            : ((set_day <= (uint8_t)lo) ? (uint8_t)hi : (uint8_t)(set_day - 1U));
+      break;
+    case 3:
+      set_hour = (delta > 0) ? ((set_hour >= (uint8_t)hi) ? (uint8_t)lo : (uint8_t)(set_hour + 1U))
+                             : ((set_hour <= (uint8_t)lo) ? (uint8_t)hi : (uint8_t)(set_hour - 1U));
+      break;
+    case 4:
+      set_min = (delta > 0) ? ((set_min >= (uint8_t)hi) ? (uint8_t)lo : (uint8_t)(set_min + 1U))
+                            : ((set_min <= (uint8_t)lo) ? (uint8_t)hi : (uint8_t)(set_min - 1U));
+      break;
+    default:
+      set_sec = (delta > 0) ? ((set_sec >= (uint8_t)hi) ? (uint8_t)lo : (uint8_t)(set_sec + 1U))
+                            : ((set_sec <= (uint8_t)lo) ? (uint8_t)hi : (uint8_t)(set_sec - 1U));
+      break;
+  }
+
+  /* 改年/月之后日可能越界（3/31 改成 2 月） */
+  if (set_day > days_in_month(set_year, set_mon))
+  {
+    set_day = days_in_month(set_year, set_mon);
+  }
+
+  set_draw_lines();
+}
+
+/** 写回 DS3231（Writetime 内部会转 BCD） */
+static void set_time_write(void)
+{
+  Writetime(DS3231_YEAR_REG,          (char)(set_year - 2000U));
+  Writetime(DS3231_MONTH_CENTURY_REG, (char)set_mon);
+  Writetime(DS3231_DATE_REG,          (char)set_day);
+  Writetime(DS3231_HOUR_REG,          (char)set_hour);
+  Writetime(DS3231_MINUTES_REG,       (char)set_min);
+  Writetime(DS3231_SECONDS_REG,       (char)set_sec);
+
+  now.year = (char)(set_year - 2000U);
+  now.mon  = (char)set_mon;
+  now.day  = (char)set_day;
+  now.hour = (char)set_hour;
+  now.min  = (char)set_min;
+  now.sec  = (char)set_sec;
+}
+
+/** 进入校时：用当前 RTC 时间做初值 */
+static void set_time_enter(void)
+{
+  set_year  = (uint16_t)(2000U + (uint16_t)now.year);
+  set_mon   = (uint8_t)now.mon;
+  set_day   = (uint8_t)now.day;
+  set_hour  = (uint8_t)now.hour;
+  set_min   = (uint8_t)now.min;
+  set_sec   = (uint8_t)now.sec;
+  set_field = 0;
+  set_mode  = 1;
+
+  btn_flush();      /* 丢掉进入时残留的事件，避免一进来就误动作 */
+
+  ST7789_Fill_Color(BLACK);
+  ST7789_WriteString(96, 30, "SET TIME", Font_16x26, CYAN, BLACK);
+  /* 提示文字按屏幕中心对齐（320 - 字符数 x 7）/ 2 */
+  ST7789_WriteString((uint16_t)((320 - 23 * 7) / 2), 186,
+                     "LEFT/RIGHT: SELECT FIELD", Font_7x10, GRAY, BLACK);
+  ST7789_WriteString((uint16_t)((320 - 31 * 7) / 2), 200,
+                     "UP/DOWN: CHANGE   CENTER: SAVE", Font_7x10, GRAY, BLACK);
+  set_draw_lines();
+}
+
+/** 校时模式的主循环体：只处理按键 */
+static void set_time_handle(void)
+{
+  /* 选字段 */
+  if (btn_short(BTN_LEFT))
+  {
+    set_field = (set_field == 0U) ? (SET_FIELDS - 1U) : (uint8_t)(set_field - 1U);
+    set_draw_lines();
+  }
+  if (btn_short(BTN_RIGHT))
+  {
+    set_field = (uint8_t)((set_field + 1U) % SET_FIELDS);
+    set_draw_lines();
+  }
+
+  /* 改数值（按住连发） */
+  if (btn_short(BTN_UP) || btn_repeat(BTN_UP))
+  {
+    set_adjust(+1);
+  }
+  if (btn_short(BTN_DOWN) || btn_repeat(BTN_DOWN))
+  {
+    set_adjust(-1);
+  }
+
+  /* 中键：保存并退出 */
+  if (btn_short(BTN_CENTER))
+  {
+    set_time_write();
+    set_mode = 0;
+    btn_flush();
+    ST7789_Fill_Color(BLACK);
+    return;
+  }
+
+  /* 摇杆按下：取消 */
+  if (btn_short(BTN_ROCK_P))
+  {
+    set_mode = 0;
+    btn_flush();
+    ST7789_Fill_Color(BLACK);
+    return;
+  }
+
+  HAL_Delay(20);      /* 校时模式没有采集，加点延时免得空转 */
+}
+
 void coreapp_loop(void)
 {
   uint8_t sub_a, sub_b, tries = 0;
@@ -1039,6 +1335,13 @@ void coreapp_loop(void)
     return;
   }
 
+  /* ---- 校时模式：暂停采集与渲染，只处理按键 ---- */
+  if (set_mode)
+  {
+    set_time_handle();
+    return;
+  }
+
   /* ---- 1) 连读两个子页，凑成一幅完整图像后再做插值和显示 ----
    * 每次读取只有当前子页的 384 个像素是新的；如果每个子页都刷一次屏，
    * 画面就永远是"一半新时刻 + 一半旧时刻"，相机一移动就被撕成棋盘。
@@ -1051,26 +1354,32 @@ void coreapp_loop(void)
 
   get_time();
 
-  //色彩映射选择（边沿触发：按住不放只会切换一次）
-  if (btn_press_edge(SW2_LF_GPIO_Port, SW2_LF_Pin, &btn_lf_prev))
+  //摇杆左右：切换配色
+  if (btn_short(BTN_ROCK_L))
   {
     color_flag++;
     if (color_flag >= COLOR_SCHEME_MAX) color_flag = 0;
   }
-  if (btn_press_edge(SW2_RG_GPIO_Port, SW2_RG_Pin, &btn_rg_prev))
+  if (btn_short(BTN_ROCK_R))
   {
     color_flag--;
     if (color_flag >= COLOR_SCHEME_MAX) color_flag = 2;
   }
 
-  if (btn_press_edge(SW_OK_GPIO_Port, SW_OK_Pin, &btn_ok_prev))
+  //五向中键：保存（只记请求，帧末执行）
+  if (btn_short(BTN_CENTER))
   {
-    /* 这里只记一个请求：真正的保存放到这一帧渲染之后执行，
-     * 否则提示框会被紧接着的渲染立刻盖掉。 */
     if (frame_ready)
     {
       save_request = 1;
     }
+  }
+
+  /* 摇杆按下：长按 2 秒才进入校时 —— 短按什么都不做，避免误触把时间改了 */
+  if (btn_vlong(BTN_ROCK_P))
+  {
+    set_time_enter();
+    return;
   }
 
   /* ---- 读子页 B（若和处理撞车读回了同一个子页，就再读一次） ---- */

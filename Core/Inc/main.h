@@ -73,8 +73,16 @@ void Error_Handler(void);
 #define SW2_OK_GPIO_Port GPIOD
 #define SW2_LF_Pin GPIO_PIN_2
 #define SW2_LF_GPIO_Port GPIOD
+#define SW_UP_Pin GPIO_PIN_3
+#define SW_UP_GPIO_Port GPIOD
+#define SW_RG_Pin GPIO_PIN_4
+#define SW_RG_GPIO_Port GPIOD
 #define SW_OK_Pin GPIO_PIN_5
 #define SW_OK_GPIO_Port GPIOD
+#define SW_DW_Pin GPIO_PIN_6
+#define SW_DW_GPIO_Port GPIOD
+#define SW_LF_Pin GPIO_PIN_7
+#define SW_LF_GPIO_Port GPIOD
 
 /* USER CODE BEGIN Private defines */
 

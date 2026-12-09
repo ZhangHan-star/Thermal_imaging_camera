@@ -22,6 +22,9 @@
 #include "stm32f4xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+/* 放在 USER CODE 块里：CubeMX 重新生成代码时才会保留。
+ * （上次加到 #include "main.h" 后面，一重新生成就被删了） */
+#include "coreapp.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -190,7 +193,9 @@ void SysTick_Handler(void)
   /* USER CODE END SysTick_IRQn 0 */
   HAL_IncTick();
   /* USER CODE BEGIN SysTick_IRQn 1 */
-
+  /* 按键扫描放在这里：主循环只有 6 fps，直接在循环里判电平会漏掉
+   * 100~150 ms 的短按；1 kHz 扫描后短按/长按/连发都能可靠识别。 */
+  btn_scan_isr();
   /* USER CODE END SysTick_IRQn 1 */
 }
 

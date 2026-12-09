@@ -24,4 +24,7 @@ void coreapp_loop(void);
 void splash_begin(void);
 void splash_step(uint8_t pct, const char *msg);
 
+/* 按键扫描：由 SysTick_Handler（1 kHz）调用，主循环只取事件。 */
+void btn_scan_isr(void);
+
 #endif

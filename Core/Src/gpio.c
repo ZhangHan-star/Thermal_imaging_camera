@@ -92,8 +92,10 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(ST7789_RST_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : SW2_RG_Pin SW2_OK_Pin SW2_LF_Pin SW_OK_Pin */
-  GPIO_InitStruct.Pin = SW2_RG_Pin|SW2_OK_Pin|SW2_LF_Pin|SW_OK_Pin;
+  /*Configure GPIO pins : SW2_RG_Pin SW2_OK_Pin SW2_LF_Pin SW_UP_Pin
+                           SW_RG_Pin SW_OK_Pin SW_DW_Pin SW_LF_Pin */
+  GPIO_InitStruct.Pin = SW2_RG_Pin|SW2_OK_Pin|SW2_LF_Pin|SW_UP_Pin
+                          |SW_RG_Pin|SW_OK_Pin|SW_DW_Pin|SW_LF_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
