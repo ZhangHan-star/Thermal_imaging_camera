@@ -465,27 +465,34 @@ void ST7789_InvertColors(uint8_t invert)
  * @param bgcolor -> background color of the char
  * @return  none
  */
+static uint16_t ch_buf[16 * 26];   /* 单字符像素缓冲（覆盖 16x26 的最大字体） */
+
 void ST7789_WriteChar(uint16_t x, uint16_t y, char ch, FontDef font, uint16_t color, uint16_t bgcolor)
 {
-	uint32_t i, b, j;
-	ST7789_Select();
-	ST7789_SetAddressWindow(x, y, x + font.width - 1, y + font.height - 1);
+	uint32_t i, b, j, n = 0;
+	uint16_t c;
+
+	/* 把整个字符先拼进缓冲，再一次性发出去。
+	 * 原来每个像素都调一次 ST7789_WriteData（= 一次 HAL_SPI_Transmit），
+	 * 一个 7x10 字符就是 70 次调用，-O0 下约 0.5 ms；整字符一次约 30 us。 */
+	if ((uint32_t)font.width * font.height > (sizeof(ch_buf) / sizeof(ch_buf[0]))) {
+		return;
+	}
 
 	for (i = 0; i < font.height; i++) {
 		b = font.data[(ch - 32) * font.height + i];
 		for (j = 0; j < font.width; j++) {
-			if ((b << j) & 0x8000) {
-				uint8_t data[] = {color >> 8, color & 0xFF};
-				ST7789_WriteData(data, sizeof(data));
-			}
-			else {
-				uint8_t data[] = {bgcolor >> 8, bgcolor & 0xFF};
-				ST7789_WriteData(data, sizeof(data));
-			}
+			c = ((b << j) & 0x8000) ? color : bgcolor;
+			ch_buf[n++] = (uint16_t)((c << 8) | (c >> 8));   /* ST7789 需要高字节在前 */
 		}
 	}
+
+	ST7789_Select();
+	ST7789_SetAddressWindow(x, y, x + font.width - 1, y + font.height - 1);
+	ST7789_WriteData((uint8_t *)ch_buf, (size_t)n * 2);
 	ST7789_UnSelect();
 }
+
 
 /**
  * @brief Write a string
